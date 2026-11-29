@@ -73,13 +73,21 @@ namespace
             quoted += (c == '\'') ? std::string("'\\''") : std::string(1, c);
         quoted += "'";
         const std::string command = write ? "zstd -q -1 -T4 -f -o " + quoted + " -" : "zstd -q -dc " + quoted;
+#if defined(_WIN32)
+        return _popen(command.c_str(), write ? "wb" : "rb");
+#else
         return popen(command.c_str(), write ? "w" : "r");
+#endif
     }
 
     void closeStream(FILE *f, const std::string &path)
     {
         if (isZstdPath(path))
+#if defined(_WIN32)
+            _pclose(f);
+#else
             pclose(f);
+#endif
         else
             std::fclose(f);
     }

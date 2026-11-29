@@ -41,7 +41,11 @@ static uint32_t *g_gifStat = nullptr;
 
 namespace
 {
+#if defined(_MSC_VER)
+    __forceinline void inRange(uint32_t offset, size_t bytes, size_t regionSize, const char *op, uint32_t address)
+#else
     __attribute__((always_inline)) inline void inRange(uint32_t offset, size_t bytes, size_t regionSize, const char *op, uint32_t address)
+#endif
     {
         if (static_cast<uint64_t>(offset) + static_cast<uint64_t>(bytes) > static_cast<uint64_t>(regionSize))
         {

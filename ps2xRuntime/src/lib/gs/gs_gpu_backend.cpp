@@ -21,7 +21,11 @@
 #include "runtime/gs/ps2_gs_memory.h"
 
 #include "runtime/ps2_gl.h"
+#if defined(__linux__)
 #include <pthread.h>
+#endif
+#include <functional>
+#include <thread>
 
 #include <algorithm>
 #include <chrono>
@@ -618,8 +622,13 @@ namespace
     const char *threadName()
     {
         static thread_local char name[32] = "";
+#if defined(__linux__)
         if (!name[0] && pthread_getname_np(pthread_self(), name, sizeof(name)) != 0)
             std::snprintf(name, sizeof(name), "?");
+#else
+        if (!name[0])
+            std::snprintf(name, sizeof(name), "thread %zx", std::hash<std::thread::id>{}(std::this_thread::get_id()) & 0xffff);
+#endif
         return name;
     }
 
