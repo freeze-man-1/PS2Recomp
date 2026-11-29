@@ -9,14 +9,17 @@
 #include "Kernel/Stubs/MemoryCard.h"
 #include "Kernel/Stubs/MPEG.h"
 
+#include <algorithm>
 #include <atomic>
 #include <deque>
 #include <chrono>
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <mutex>
 
@@ -485,8 +488,17 @@ struct PS2SaveStateAccess
             ee.m_pendingInvocations.clear();
             ee.m_deadlines.clear();
             for (const Deadline &d : deadlines)
-                ee.m_deadlines.push_back({d.cycle, now + std::chrono::nanoseconds(std::max<int64_t>(0, d.hostNs)), d.event,
-                                          d.sequence});
+            {
+                // A state saved while the guest ran ahead of the host clock (unpaced, or fast-forwarding) carries host
+                // deadlines far in the future; paced play would then wait for them with the guest clock stopped. Host
+                // time to an event is at most the guest time left until its cycle.
+                const uint64_t left = d.cycle > eeCycle ? d.cycle - eeCycle : 0u;
+                const uint64_t hz = EeScheduler::kEeClockHz;
+                const int64_t guestNs = static_cast<int64_t>(std::min<uint64_t>(
+                    (left / hz) * 1000000000ull + (left % hz) * 1000000000ull / hz, static_cast<uint64_t>(std::numeric_limits<int64_t>::max() / 2)));
+                const int64_t hostNs = std::clamp<int64_t>(d.hostNs, 0, guestNs);
+                ee.m_deadlines.push_back({d.cycle, now + std::chrono::nanoseconds(hostNs), d.event, d.sequence});
+            }
             ee.m_eventSequence = eventSeq;
             ee.updateNextDeadline();
         }
