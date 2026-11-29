@@ -190,3 +190,11 @@ namespace ps2x::gl
     bool load(std::string *missing = nullptr);
 }
 #endif
+
+namespace ps2x::gl
+{
+    // glTextureBarrier (desktop OpenGL 4.5, ARB/NV_texture_barrier), or null. The caller checks that the current
+    // context supports it: OpenGL ES has no such function, and the lookup may still return a pointer there.
+    using TextureBarrierFn = void(GL_APIENTRYP)(void);
+    TextureBarrierFn textureBarrier();
+}

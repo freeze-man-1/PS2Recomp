@@ -1,8 +1,20 @@
 // Fills the GL function pointers of runtime/ps2_gl.h (PS2X_GL_LOADER builds).
 #include "runtime/ps2_gl.h"
 
-#if defined(PS2X_GL_LOADER)
 #include <SDL3/SDL.h>
+
+namespace ps2x::gl
+{
+    TextureBarrierFn textureBarrier()
+    {
+        auto fn = reinterpret_cast<TextureBarrierFn>(SDL_GL_GetProcAddress("glTextureBarrier"));
+        if (!fn)
+            fn = reinterpret_cast<TextureBarrierFn>(SDL_GL_GetProcAddress("glTextureBarrierNV"));
+        return fn;
+    }
+}
+
+#if defined(PS2X_GL_LOADER)
 
 #define PS2X_GL_DEFINE(name, type) type ps2x_##name = nullptr;
 PS2X_GL_FUNCTIONS(PS2X_GL_DEFINE)

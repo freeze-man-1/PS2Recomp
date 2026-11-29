@@ -3028,6 +3028,10 @@ struct GSGpuBackend::Replayer
     GLuint program = 0u, vao = 0u, vbo = 0u, emptyTex = 0u;
     GLint locI = -1, locF = -1, locTex = -1, locDst = -1;
     GLuint fetchProgram = 0u; // accurate draws through framebuffer fetch; 0 when unavailable
+    // Without framebuffer fetch, on desktop GL 4.5: accurate draws read their own target after a texture barrier
+    // (their primitives never overlap) instead of a copy of it. Null when unavailable.
+    ps2x::gl::TextureBarrierFn textureBarrier = nullptr;
+    bool dstIsTarget = false; // texture unit 1 holds the draw target (texture barrier path)
     GLint locFetchI = -1, locFetchF = -1;
     GLuint currentProgram = 0u;
     GLuint scratch = 0u;
@@ -3327,6 +3331,36 @@ struct GSGpuBackend::Replayer
         std::fprintf(stderr, "[gs:gpu] accurate blending through framebuffer fetch\n");
     }
 
+    // NVIDIA's and AMD's desktop drivers have no framebuffer fetch. Copying the destination before each accurate
+    // draw makes the driver finish the work queued before it, a thousand times a frame in 3D scenes; a texture
+    // barrier lets the draw read the target directly.
+    void initTextureBarrier()
+    {
+        if (fetchProgram != 0u)
+            return;
+        const char *off = std::getenv("PS2X_GS_TEXBARRIER");
+        if (off && std::strcmp(off, "0") == 0)
+            return;
+        const char *version = reinterpret_cast<const char *>(glGetString(GL_VERSION));
+        if (!version || std::strncmp(version, "OpenGL ES", 9) == 0)
+            return;
+        int major = 0, minor = 0;
+        std::sscanf(version, "%d.%d", &major, &minor);
+        bool supported = major > 4 || (major == 4 && minor >= 5);
+        GLint n = 0;
+        glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+        for (GLint i = 0; i < n && !supported; ++i)
+        {
+            const char *e = reinterpret_cast<const char *>(glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
+            supported = e && (std::strcmp(e, "GL_ARB_texture_barrier") == 0 || std::strcmp(e, "GL_NV_texture_barrier") == 0);
+        }
+        if (!supported)
+            return;
+        textureBarrier = ps2x::gl::textureBarrier();
+        if (textureBarrier)
+            std::fprintf(stderr, "[gs:gpu] accurate blending through texture barriers\n");
+    }
+
     bool init()
     {
         if (initialized || failed)
@@ -3364,6 +3398,7 @@ struct GSGpuBackend::Replayer
         if (const char *v = std::getenv("PS2X_GS_HWFILTER"))
             useHwFilter = std::strcmp(v, "0") != 0;
         initFetchProgram();
+        initTextureBarrier();
 
         glGenVertexArrays(1, &vao);
         glGenBuffers(1, &vbo);
@@ -3881,6 +3916,13 @@ void main()
         {
             glDisable(GL_BLEND);
         }
+        if (dstIsTarget)
+        {
+            // Nothing samples the previous target from here on (the next accurate draw binds its own).
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, emptyTex);
+            dstIsTarget = false;
+        }
         glActiveTexture(GL_TEXTURE0);
         GLuint tex = emptyTex;
         if ((ds.texId & kTexFromSurface) != 0u)
@@ -3925,7 +3967,16 @@ void main()
             uniF = v ? v->locF : fetch ? locFetchF : locF;
             bindFilter(v != nullptr && hwFilter, modes, ds.uf[2][3] > 0.5f);
         };
-        if (ds.accurate && !fetch)
+        if (ds.accurate && !fetch && textureBarrier)
+        {
+            // The shader reads the target itself: each pixel once, by the fragment that writes it.
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, surf.tex);
+            glActiveTexture(GL_TEXTURE0);
+            textureBarrier();
+            dstIsTarget = true;
+        }
+        else if (ds.accurate && !fetch)
         {
             // Destination copy of the pixels this command covers (its primitives do not overlap).
             const int32_t x0 = std::max(c.box[0], ds.scissor[0]);
@@ -4083,6 +4134,7 @@ void main()
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, emptyTex);
         glActiveTexture(GL_TEXTURE0);
+        dstIsTarget = false;
         glBindVertexArray(vao);
         glBindBuffer(GL_ARRAY_BUFFER, vbo);
         const size_t bytes = verts.size() * sizeof(GpuVertex);
