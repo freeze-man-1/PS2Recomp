@@ -596,6 +596,8 @@ namespace
 
     // PS2X_GS_ACCURATE=0 disables shader blending (fixed-function approximations only).
     bool g_accurateBlend = true;
+    // PS2X_GS_ACCURATE16: shader blending for 16-bit targets; 1 always, 0 never, unset only with framebuffer fetch.
+    int g_accurate16 = -1;
     // GL_EXT_shader_framebuffer_fetch: accurate draws read the destination in the shader, in
     // primitive order, instead of from a copy made before each draw.
     std::atomic<bool> g_fbFetch{false};
@@ -2014,8 +2016,12 @@ struct GSGpuBackend::Recorder
         // Shader blending against a destination copy where fixed-function blending cannot
         // reproduce WritePixel(): 16-bit targets (5-bit truncation between layers), Ad, factors
         // above 1.0, partial FBMSK, DATE, PABE/FBA cases the alpha output cannot also carry.
+        // Without framebuffer fetch (NVIDIA, AMD) a shader-blended draw cannot overlap itself, so a 3D model
+        // breaks into thousands of draws; there a 16-bit target alone is blended in fixed function, which only
+        // loses the truncation between layers (a colour step at most where translucent layers stack).
         const bool date = ((ctx.test >> 14) & 1u) != 0u && !ct24;
-        const bool needAccurate = (blend.enable && (ct16 || stats.blendOverOne != over1Before || stats.blendAd != adBefore ||
+        const bool exact16 = g_accurate16 == 1 || (g_accurate16 < 0 && g_fbFetch.load(std::memory_order_relaxed));
+        const bool needAccurate = (blend.enable && ((ct16 && exact16) || stats.blendOverOne != over1Before || stats.blendAd != adBefore ||
                                                     (st.pabe && blend.pabeAlpha < 0) || (fba && blend.outAlphaMode == 1))) ||
                                   stats.fbmskPartial != fbmskBefore || date;
         if (needAccurate && g_accurateBlend)
@@ -4731,6 +4737,8 @@ GSGpuBackend::GSGpuBackend()
         g_dumpAfter = ~0ull;
         g_dumpState = 1;
     }
+    if (const char *v = std::getenv("PS2X_GS_ACCURATE16"))
+        g_accurate16 = std::strcmp(v, "0") != 0 ? 1 : 0;
     if (const char *v = std::getenv("PS2X_GS_ACCURATE"))
         g_accurateBlend = std::strcmp(v, "0") != 0;
     m_rec->syncHook = [this](const PageSet &pages) { syncPagesToVram(pages); };
