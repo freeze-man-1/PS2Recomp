@@ -2709,6 +2709,7 @@ void PS2Runtime::run()
         gameThreadFinished.store(true, std::memory_order_release); });
 
     uint64_t tick = 0;
+    const auto loopStart = std::chrono::steady_clock::now(); // [run:tick] t=: real seconds, to read speeds from a log
     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
     {
         PS2_IF_AGRESSIVE_LOGS({
@@ -2727,6 +2728,7 @@ void PS2Runtime::run()
                 const auto eeSnapshot = m_eeScheduler->snapshot();
 
                 RUNTIME_LOG("[run:tick] tick=" << tick
+                                               << " t=" << std::chrono::duration<double>(std::chrono::steady_clock::now() - loopStart).count()
                                                << " pc=0x" << std::hex << dbgPc
                                                << " ra=0x" << dbgRa
                                                << " sp=0x" << dbgSp
