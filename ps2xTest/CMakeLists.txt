@@ -104,3 +104,11 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebI
     EnableFastReleaseMode(ps2_test_lib)
     EnableFastReleaseMode(ps2x_tests)
 endif()
+
+# Translated VU1 programs against the interpreter (needs images from the game ELF, see the source).
+add_executable(ps2x_vu1check EXCLUDE_FROM_ALL src/vu1_check.cpp $<TARGET_OBJECTS:ps2_test_function_table>)
+target_include_directories(ps2x_vu1check PRIVATE
+    ${CMAKE_SOURCE_DIR}/ps2xRuntime/include
+    ${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib
+)
+target_link_libraries(ps2x_vu1check PRIVATE ps2_test_lib ps2_recomp_lib ps2_analyzer_lib ps2_runtime)

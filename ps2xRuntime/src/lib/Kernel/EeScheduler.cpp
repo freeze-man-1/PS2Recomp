@@ -1,3 +1,9 @@
+#include "runtime/ps2_savestate.h"
+#include "runtime/ps2_movie.h"
+#include <optional>
+#include <chrono>
+#include <cstdlib>
+#include <iostream>
 #include "runtime/ee_scheduler.h"
 
 #include "ps2_log.h"
@@ -8,6 +14,8 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+
+extern bool g_guestUnwinding; // ps2_runtime.cpp
 
 namespace
 {
@@ -165,6 +173,11 @@ void EeScheduler::run()
             break;
         }
 
+        // Between two guest functions every thread's state is all in its record (threads have no host stacks), so a
+        // save state can be taken or loaded here.
+        if (ps2x::savestate::serviceAtIdle(m_runtime))
+            continue; // the machine was replaced by a save state
+
         if (m_currentThreadId == 0)
         {
             GuestThread *next = selectReady();
@@ -296,6 +309,7 @@ void EeScheduler::run()
         {
             m_insideInterrupt = !running->invocations.empty() && running->invocations.back().kind == GuestInvocationKind::Interrupt;
             m_guestExecuting.store(true, std::memory_order_release);
+            g_guestUnwinding = false;
             function(m_rdram, &context, &m_runtime);
             m_guestExecuting.store(false, std::memory_order_release);
             m_insideInterrupt = false;
@@ -470,6 +484,21 @@ int EeScheduler::deleteThread(int id, uint32_t &ownedStack)
     if (it->second.ownsStack)
     {
         ownedStack = it->second.stack;
+    }
+    // Recycle this thread's interrupt/callback invocation stacks. Games that create a fresh
+    // worker per task (e.g. one MPEG decode thread per movie) otherwise leak 16 KB of the
+    // top-of-RAM callback stack region per thread until it collides with the main stack.
+    for (auto stackIt = m_invocationStackTops.begin(); stackIt != m_invocationStackTops.end();)
+    {
+        if (static_cast<int>(stackIt->first >> 32u) == id)
+        {
+            m_freeInvocationStackTops.push_back(stackIt->second);
+            stackIt = m_invocationStackTops.erase(stackIt);
+        }
+        else
+        {
+            ++stackIt;
+        }
     }
     m_threads.erase(it);
     publishSnapshot();
@@ -1170,8 +1199,21 @@ uint32_t EeScheduler::invocationStackTop()
     {
         return existing->second;
     }
+    if (!m_freeInvocationStackTops.empty())
+    {
+        const uint32_t recycled = m_freeInvocationStackTops.back();
+        m_freeInvocationStackTops.pop_back();
+        m_invocationStackTops.emplace(key, recycled);
+        return recycled;
+    }
     constexpr uint32_t kInvocationStackSize = 0x4000u;
-    const uint32_t top = m_runtime.reserveAsyncCallbackStack(kInvocationStackSize, 16u);
+    uint32_t top = m_runtime.reserveAsyncCallbackStack(kInvocationStackSize, 16u);
+    if (top == 0u)
+    {
+        // Top-of-RAM region (above the main stack) exhausted: fall back to the runtime heap.
+        const uint32_t base = m_runtime.guestMalloc(kInvocationStackSize, 16u);
+        top = base != 0u ? base + kInvocationStackSize - 0x10u : 0u;
+    }
     if (top == 0u)
     {
         throw std::runtime_error("EE invocation stack space exhausted");
@@ -1753,15 +1795,18 @@ void EeScheduler::processPendingEvents()
             dispatchIrq(false, 9u + timer);
         }
     }
-    std::deque<EeEvent> pending;
+    // An empty deque still allocates its map, so only take the events when there are some.
+    std::optional<std::deque<EeEvent>> pending;
     {
         std::lock_guard lock(m_eventMutex);
-        pending.swap(m_events);
+        if (!m_events.empty())
+            pending.emplace().swap(m_events);
     }
-    for (const EeEvent &event : pending)
-    {
-        processEvent(event);
-    }
+    if (pending)
+        for (const EeEvent &event : *pending)
+        {
+            processEvent(event);
+        }
 
     {
         std::lock_guard lock(m_eventMutex);
@@ -1798,7 +1843,13 @@ void EeScheduler::processDueDeadlines()
                 return;
             }
 
-            if (now < pacingDeadline)
+            // Deterministic runs: the host clock only paces. Everything due by cycle count fires now, in cycle order,
+            // however late the host is, so the guest sees the same event order on every run.
+            const bool det = ps2x::movie::deterministic();
+            if (det && !ps2x::movie::paced())
+            {
+            }
+            else if (now < pacingDeadline)
             {
                 m_eventCv.wait_until(lock, pacingDeadline, [this]()
                                      { return !m_events.empty() ||
@@ -1812,9 +1863,9 @@ void EeScheduler::processDueDeadlines()
 
             const auto pacedNow = std::chrono::steady_clock::now();
             auto firstFuture = std::partition(m_deadlines.begin(), m_deadlines.end(),
-                                              [this, pacedNow](const ScheduledEvent &item)
+                                              [this, pacedNow, det](const ScheduledEvent &item)
                                               { return item.deadlineCycle <= m_eeCycle &&
-                                                       item.hostDeadline <= pacedNow; });
+                                                       (det || item.hostDeadline <= pacedNow); });
             due.insert(due.end(),
                        std::make_move_iterator(m_deadlines.begin()),
                        std::make_move_iterator(firstFuture));
@@ -1847,11 +1898,13 @@ void EeScheduler::processDueDeadlines()
         {
             if (scheduled.event.type == EeEventType::VBlankStart)
             {
+                // Time lost to a slow stretch is dropped: repaying it would run the game too fast afterwards.
+                const auto paceBase = std::max(scheduled.hostDeadline, std::chrono::steady_clock::now() - 3 * kVBlankPeriod);
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
-                              scheduled.hostDeadline + kVBlankDuration,
+                              paceBase + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
                 scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
-                              scheduled.hostDeadline + kVBlankPeriod,
+                              paceBase + kVBlankPeriod,
                               EeEvent{EeEventType::VBlankStart, 0, 0});
             }
             processEvent(scheduled.event);
@@ -1868,6 +1921,16 @@ void EeScheduler::processEvent(const EeEvent &event)
         break;
     case EeEventType::VBlankStart:
         ++m_vsyncTick;
+        ps2x::movie::onVBlank(m_runtime, m_vsyncTick, m_eeCycle);
+        // PS2X_STALL_LOG=1: report every vertical blank more than 60 ms after the one before.
+        if (static const bool s_stallLog = std::getenv("PS2X_STALL_LOG") != nullptr; s_stallLog)
+        {
+            static auto s_last = std::chrono::steady_clock::now();
+            const auto now = std::chrono::steady_clock::now();
+            if (const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - s_last).count(); ms > 60)
+                std::cerr << "[stall:game] " << ms << " ms before vsync=" << m_vsyncTick << std::endl;
+            s_last = now;
+        }
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
         if ((m_vsyncTick & 1u) != 0u)
         {
@@ -2029,13 +2092,21 @@ void EeScheduler::waitForEvent()
     if (hasTimerDeadline)
     {
         const auto timerHostDeadline = std::chrono::steady_clock::now() + eeCyclesToHostDuration(timerCycles);
-        if (timerHostDeadline < hostDeadline)
+        // Which comes first is a question of guest time. Comparing host deadlines (the event's was set when it was
+        // scheduled, the timer's just now) let a late host skip a timer interrupt past a vblank; deterministic runs
+        // compare cycles.
+        const bool timerFirst = ps2x::movie::deterministic()
+                                    ? (m_deadlines.empty() || m_eeCycle + timerCycles < deadlineCycle)
+                                    : timerHostDeadline < hostDeadline;
+        if (timerFirst)
         {
             deadlineCycle = m_eeCycle + timerCycles;
             hostDeadline = timerHostDeadline;
         }
     }
 
+    if (ps2x::movie::deterministic() && !ps2x::movie::paced())
+        hostDeadline = std::chrono::steady_clock::now(); // unpaced: jump straight to the next event
     const bool signaled = m_eventCv.wait_until(lock, hostDeadline, [this]()
                                                { return !m_events.empty() ||
                                                         m_stopRequested.load(std::memory_order_acquire); });

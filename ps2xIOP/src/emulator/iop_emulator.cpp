@@ -18,6 +18,9 @@
 #include "iop_emulator_const.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
 #include <cctype>
 #include <map>
 #include <optional>
@@ -37,6 +40,7 @@ namespace ps2x::iop::detail
         constexpr uint32_t kCallStackSize = 0x2000u;
         constexpr uint32_t kCallStackCapacity = (kCallStackLimit - kCallStackBase) / kCallStackSize;
         constexpr uint64_t kCdvdCompletionCycles = 128u;
+        constexpr uint64_t kMaxHandlerWaitCycles = 2'000'000u;
 
         uint32_t physicalAddress(uint32_t address)
         {
@@ -245,6 +249,42 @@ namespace ps2x::iop::detail
                 cpu.gpr[2] = value;
             };
 
+            // PS2X_IOP_TRACE: log the file/CD calls of the IOP modules (args, a string at a0, and v0 on return).
+            struct FileTrace
+            {
+                const IopImportCall &call;
+                CpuState &cpu;
+                bool on;
+                ~FileTrace()
+                {
+                    if (on)
+                        std::fprintf(stderr, " -> v0=%x\n", cpu.gpr[2]);
+                }
+            };
+            static const bool traceFiles = [] { const char *e = std::getenv("PS2X_IOP_TRACE"); return e && *e && *e != '0'; }();
+            FileTrace fileTrace{call, cpu, traceFiles && (iequals(call.library, "cdvdman") || iequals(call.library, "ioman") || iequals(call.library, "timrman") || (iequals(call.library, "sysclib") && (call.ordinal == 35u || call.ordinal == 22u || call.ordinal == 23u)))};
+            if (fileTrace.on)
+            {
+                std::string text;
+                for (uint32_t i = 0; i < 64u && (a0 & 0x1FFFFFFFu) < IopMemory::RamSize; ++i)
+                {
+                    const uint8_t c = memory.read8(a0 + i);
+                    if (c < 0x20u || c > 0x7Eu)
+                        break;
+                    text.push_back(static_cast<char>(c));
+                }
+                std::string text1;
+                for (uint32_t i = 0; i < 64u && (cpu.gpr[5] & 0x1FFFFFFFu) < IopMemory::RamSize && cpu.gpr[5] > 0x1000u; ++i)
+                {
+                    const uint8_t c = memory.read8(cpu.gpr[5] + i);
+                    if (c < 0x20u || c > 0x7Eu)
+                        break;
+                    text1.push_back(static_cast<char>(c));
+                }
+                std::fprintf(stderr, "[IOP:file] %s:%u a0=%x a1=%x a2=%x a3=%x \"%s\" \"%s\"", std::string(call.library).c_str(), call.ordinal, a0,
+                             cpu.gpr[5], cpu.gpr[6], cpu.gpr[7], text.c_str(), text1.c_str());
+            }
+
             if (iequals(call.library, "sysmem") && sysmem.dispatchImport(call.ordinal, cpu))
                 return ImportDisposition::Handled;
 
@@ -274,6 +314,12 @@ namespace ps2x::iop::detail
             }
             if (iequals(call.library, "thsemap"))
             {
+                // RPC server functions run here as plain calls, between the slices of the IOP threads. One
+                // that waits for a semaphore a thread still holds must let that thread run on, as on the
+                // console: going ahead at once lets both work on the same data. (RTFSSIOP lost a read this
+                // way: its thread cleared the event the server function had just set, and the game hung.)
+                if (call.ordinal == 8u)
+                    waitInHandler(static_cast<int>(a0));
                 return kernel.dispatchSemaphoreImport(call.ordinal, cpu)
                            ? ImportDisposition::Handled
                            : ImportDisposition::Missing;
@@ -553,6 +599,21 @@ namespace ps2x::iop::detail
             servicingGuestCallbacks = false;
         }
 
+        void waitInHandler(int semaphoreId) noexcept
+        {
+            if (servicingDmaInterrupts || servicingGuestCallbacks || !kernel.handlerMustWait(semaphoreId))
+                return;
+            const uint64_t limit = totalCycles + kMaxHandlerWaitCycles;
+            const uint64_t start = totalCycles;
+            while (totalCycles < limit && kernel.handlerMustWait(semaphoreId))
+                runCycles(kDefaultSlice);
+            const bool got = !kernel.handlerMustWait(semaphoreId);
+            if (++handlerWaits <= 4u || !got)
+                log(got ? LogLevel::Info : LogLevel::Warning,
+                    "[IOP] RPC server function waited " + std::to_string(totalCycles - start) + " cycles for semaphore " +
+                        std::to_string(semaphoreId) + (got ? "" : " and did not get it"));
+        }
+
         void runCycles(uint64_t cycles) noexcept
         {
             try
@@ -577,6 +638,9 @@ namespace ps2x::iop::detail
                     }
                     const uint64_t before = totalCycles;
                     runCpu(next->cpu, static_cast<uint32_t>(std::min<uint64_t>(kDefaultSlice, target - totalCycles)));
+                    // A thread with interrupts off cannot be preempted: let it finish that section.
+                    for (int i = 0; i < 64 && memory.interruptControl() == 0u && !next->cpu.stopped && !next->cpu.yielded; ++i)
+                        runCpu(next->cpu, 64u);
                     kernel.endTimeslice(*next, kThreadReturnSentinel);
                     if (totalCycles == before)
                         ++totalCycles;
@@ -697,6 +761,7 @@ namespace ps2x::iop::detail
         std::map<int, Module> modules;
         std::map<int, uint64_t> pendingDmaInterrupts;
         std::multimap<uint64_t, ScheduledGuestCallback> pendingGuestCallbacks;
+        uint32_t handlerWaits = 0u;
         uint32_t nextModuleId = 1;
         uint32_t moduleCursor = kModuleLoadBase;
         uint64_t totalCycles = 0;
@@ -741,11 +806,20 @@ namespace ps2x::iop::detail
 
     void IopEmulator::runEeCycles(uint64_t eeCycles) noexcept
     {
+        // Generated EE code reports every 32-cycle checkpoint here; running the IOP scheduler
+        // (DMA/callback/timer service + thread scans) for 4 IOP cycles at a time cost more than
+        // the guest work and ran movies at ~0.1x. Batch into ~14 us quanta instead: far below
+        // any SIF/RPC latency the IOP side is expected to have, and RPCs are serviced
+        // synchronously through handleRpc() regardless.
+        constexpr uint64_t kBatchEeCycles = 4096u;
         const uint64_t total = m_impl->eeCycleCarry + eeCycles;
-        const uint64_t iopCycles = total / 8u;
+        if (total < kBatchEeCycles)
+        {
+            m_impl->eeCycleCarry = total;
+            return;
+        }
         m_impl->eeCycleCarry = total % 8u;
-        if (iopCycles)
-            m_impl->runCycles(iopCycles);
+        m_impl->runCycles(total / 8u);
     }
 
     RpcResult IopEmulator::handleRpc(const RpcRequest &request)
@@ -789,6 +863,16 @@ namespace ps2x::iop::detail
     {
         return isMemoryRange(address, size) &&
                m_impl->memory.zeroRam(address, size);
+    }
+
+    void IopEmulator::saveMemoryState(std::vector<uint8_t> &out) const
+    {
+        m_impl->memory.saveState(out);
+    }
+
+    bool IopEmulator::loadMemoryState(const std::vector<uint8_t> &in)
+    {
+        return m_impl->memory.loadState(in);
     }
 
     bool IopEmulator::isMemoryRange(uint32_t address, size_t size) const

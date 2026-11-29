@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 #include "iop_memory.h"
 
 #include <algorithm>
@@ -33,6 +35,8 @@ namespace ps2x::iop::detail
         m_hardware.clear();
         m_allocations.clear();
         m_heapCursor = HeapBase;
+        m_lowHeapFloor = HeapBase;
+        m_moduleArenaTop = 0x00010000u;
         m_interruptStatus = 0;
         m_interruptMask = 0;
         m_interruptControl = 1;
@@ -282,7 +286,21 @@ namespace ps2x::iop::detail
         return result;
     }
 
+    static bool allocTrace()
+    {
+        static const bool on = [] { const char *e = std::getenv("PS2X_IOP_TRACE"); return e && *e && *e != '0'; }();
+        return on;
+    }
+
     uint32_t IopMemory::allocate(uint32_t size, uint32_t alignment, std::optional<uint32_t> fixed)
+    {
+        const uint32_t address = allocateBlock(size, alignment, fixed);
+        if (allocTrace())
+            std::fprintf(stderr, "[IOP:alloc] size=%x align=%x fixed=%x -> %x\n", size, alignment, fixed.value_or(0u), address);
+        return address;
+    }
+
+    uint32_t IopMemory::allocateBlock(uint32_t size, uint32_t alignment, std::optional<uint32_t> fixed)
     {
         size = alignUp(std::max(size, 1u), 16u);
         alignment = std::max<uint32_t>(alignment, 4u);
@@ -299,7 +317,8 @@ namespace ps2x::iop::detail
             return address;
         }
 
-        uint32_t candidate = alignUp(m_heapCursor, alignment);
+        // First fit from the bottom of the heap, like the IOP sysmem allocator, so freed blocks are reused.
+        uint32_t candidate = alignUp(HeapBase, alignment);
         for (;;)
         {
             bool overlap = false;
@@ -316,7 +335,35 @@ namespace ps2x::iop::detail
                 break;
         }
         if (candidate > HeapLimit || size > HeapLimit - candidate)
-            return 0u;
+        {
+            // Spill into the unused top of the module arena, growing downward.
+            constexpr uint32_t kArenaGuard = 0x1000u;
+            const uint32_t alignMask = ~(alignment - 1u);
+            // First fit downward from HeapBase, so blocks freed in the low heap are reused.
+            if (HeapBase < size)
+                return 0u;
+            uint32_t low = (HeapBase - size) & alignMask;
+            for (bool moved = true; moved;)
+            {
+                moved = false;
+                for (const auto &block : m_allocations)
+                {
+                    if (low < block.address + block.size && block.address < low + size)
+                    {
+                        if (block.address < size)
+                            return 0u;
+                        low = (block.address - size) & alignMask;
+                        moved = true;
+                    }
+                }
+            }
+            if (low < m_moduleArenaTop + kArenaGuard)
+                return 0u;
+            m_allocations.push_back({low, size});
+            markOwned(low, size);
+            m_lowHeapFloor = std::min(m_lowHeapFloor, low);
+            return low;
+        }
         m_allocations.push_back({candidate, size});
         markOwned(candidate, size);
         m_heapCursor = std::max(m_heapCursor, candidate + size);
@@ -325,6 +372,8 @@ namespace ps2x::iop::detail
 
     bool IopMemory::freeAllocation(uint32_t address)
     {
+        if (allocTrace())
+            std::fprintf(stderr, "[IOP:free] %x\n", address);
         const auto block = std::find_if(m_allocations.begin(), m_allocations.end(),
                                         [&](const Allocation &candidate)
                                         { return candidate.address == address; });
@@ -339,7 +388,9 @@ namespace ps2x::iop::detail
 
     uint32_t IopMemory::maxFreeMemory() const
     {
-        return m_heapCursor < HeapLimit ? HeapLimit - m_heapCursor : 0u;
+        const uint32_t high = m_heapCursor < HeapLimit ? HeapLimit - m_heapCursor : 0u;
+        const uint32_t low = m_lowHeapFloor > m_moduleArenaTop + 0x1000u ? m_lowHeapFloor - m_moduleArenaTop - 0x1000u : 0u;
+        return std::max(high, low);
     }
 
     std::optional<IopMemory::Allocation> IopMemory::allocationContaining(uint32_t address) const
@@ -367,5 +418,119 @@ namespace ps2x::iop::detail
             result.push_back(ch);
         }
         return result;
+    }
+
+    namespace
+    {
+        template <typename T>
+        void putValue(std::vector<uint8_t> &out, const T &v)
+        {
+            const auto *p = reinterpret_cast<const uint8_t *>(&v);
+            out.insert(out.end(), p, p + sizeof(T));
+        }
+        void putBytes(std::vector<uint8_t> &out, const std::vector<uint8_t> &v)
+        {
+            putValue(out, static_cast<uint64_t>(v.size()));
+            out.insert(out.end(), v.begin(), v.end());
+        }
+        struct StateReader
+        {
+            const uint8_t *p, *end;
+            bool ok = true;
+            template <typename T>
+            T value()
+            {
+                T v{};
+                if (static_cast<size_t>(end - p) < sizeof(T))
+                {
+                    ok = false;
+                    return v;
+                }
+                std::memcpy(&v, p, sizeof(T));
+                p += sizeof(T);
+                return v;
+            }
+            bool bytes(std::vector<uint8_t> &v)
+            {
+                const uint64_t n = value<uint64_t>();
+                if (!ok || n != v.size() || static_cast<uint64_t>(end - p) < n)
+                    return ok = false;
+                std::memcpy(v.data(), p, n);
+                p += n;
+                return true;
+            }
+        };
+    }
+
+    void IopMemory::saveState(std::vector<uint8_t> &out) const
+    {
+        putValue(out, uint32_t{1}); // layout version
+        putBytes(out, m_ram);
+        putBytes(out, m_owned);
+        putBytes(out, m_scratch);
+        putValue(out, static_cast<uint64_t>(m_hardware.size()));
+        for (const auto &[address, value] : m_hardware)
+        {
+            putValue(out, address);
+            putValue(out, value);
+        }
+        putValue(out, static_cast<uint64_t>(m_allocations.size()));
+        for (const Allocation &a : m_allocations)
+        {
+            putValue(out, a.address);
+            putValue(out, a.size);
+        }
+        putValue(out, m_heapCursor);
+        putValue(out, m_lowHeapFloor);
+        putValue(out, m_moduleArenaTop);
+        putValue(out, m_interruptStatus);
+        putValue(out, m_interruptMask);
+        putValue(out, m_interruptControl);
+    }
+
+    bool IopMemory::loadState(const std::vector<uint8_t> &in)
+    {
+        StateReader r{in.data(), in.data() + in.size()};
+        if (r.value<uint32_t>() != 1u)
+            return false;
+        std::vector<uint8_t> ram(m_ram.size()), owned(m_owned.size()), scratch(m_scratch.size());
+        if (!r.bytes(ram) || !r.bytes(owned) || !r.bytes(scratch))
+            return false;
+        std::unordered_map<uint32_t, uint32_t> hardware;
+        for (uint64_t n = r.value<uint64_t>(); r.ok && n > 0; --n)
+        {
+            const uint32_t address = r.value<uint32_t>();
+            hardware[address] = r.value<uint32_t>();
+        }
+        std::vector<Allocation> allocations;
+        for (uint64_t n = r.value<uint64_t>(); r.ok && n > 0; --n)
+        {
+            Allocation a;
+            a.address = r.value<uint32_t>();
+            a.size = r.value<uint32_t>();
+            allocations.push_back(a);
+        }
+        const uint32_t heapCursor = r.value<uint32_t>();
+        const uint32_t lowHeapFloor = r.value<uint32_t>();
+        const uint32_t moduleArenaTop = r.value<uint32_t>();
+        const uint32_t interruptStatus = r.value<uint32_t>();
+        const uint32_t interruptMask = r.value<uint32_t>();
+        const uint32_t interruptControl = r.value<uint32_t>();
+        if (!r.ok || r.p != r.end)
+            return false;
+        // Copied in place: other parts of the emulator keep pointers into these buffers.
+        std::copy(ram.begin(), ram.end(), m_ram.begin());
+        std::copy(owned.begin(), owned.end(), m_owned.begin());
+        std::copy(scratch.begin(), scratch.end(), m_scratch.begin());
+        m_hardware.swap(hardware);
+        m_allocations.swap(allocations);
+        m_heapCursor = heapCursor;
+        m_lowHeapFloor = lowHeapFloor;
+        m_moduleArenaTop = moduleArenaTop;
+        m_interruptStatus = interruptStatus;
+        m_interruptMask = interruptMask;
+        m_interruptControl = interruptControl;
+        m_dmaStart.reset();
+        return true;
     }
 }

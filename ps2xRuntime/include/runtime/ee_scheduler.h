@@ -398,6 +398,7 @@ private:
     void publishDebugContext(const R5900Context &context);
     void publishIdleDebugContext();
 
+    friend struct PS2SaveStateAccess; // ps2_savestate.cpp
     PS2Runtime &m_runtime;
     uint8_t *m_rdram = nullptr;
     std::array<std::deque<int>, kPriorityCount> m_readyQueues{};
@@ -448,6 +449,7 @@ private:
     uint32_t m_gsVSyncCallbackGp = 0;
     uint32_t m_gsVSyncCallbackSp = 0;
     std::unordered_map<uint64_t, uint32_t> m_invocationStackTops;
+    std::vector<uint32_t> m_freeInvocationStackTops; // recycled from deleted threads
     std::atomic<uint64_t> m_nextDeadlineCycle{0};
 
     mutable std::mutex m_snapshotMutex;

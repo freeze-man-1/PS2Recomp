@@ -3,9 +3,12 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ps2_memory.h"
 #include "ps2_vu1_detail.h"
+#include "ps2_vu1_native.h"
+#include "programs/auto_common.h"
 
 #include <algorithm>
 #include <cfenv>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -13,12 +16,110 @@
 #include <filesystem>
 #include <limits>
 #include <ps2_log.h>
+#include <vector>
+#include <map>
+#include <string>
+#include <xmmintrin.h>
 
 namespace
 {
     constexpr uint8_t laneForComponent(uint32_t component)
     {
         return static_cast<uint8_t>(1u << (3u - component));
+    }
+
+    // PS2X_VU1_VERIFY: records PATH1 packets, and holds back the native run's copies.
+    struct KickCapture
+    {
+        std::vector<std::vector<uint8_t>> packets;
+        bool submit = true;
+    };
+    KickCapture *s_kickCapture = nullptr;
+    // Whether an enabled D or T halt could happen: only if some instruction in micro memory carries that bit.
+    // Scanned once per micro-memory generation, and only while the game has a halt enabled.
+    bool mayHalt(const VU1State &state, const uint8_t *code, uint32_t codeSize, uint64_t generation)
+    {
+        if (!state.dBitEnabled && !state.tBitEnabled)
+            return false;
+        static uint64_t seen = ~0ull;
+        static const uint8_t *seenCode = nullptr;
+        static uint32_t bits = 0u; // the D and T bits of all upper instruction words
+        if (seen != generation || seenCode != code)
+        {
+            seen = generation;
+            seenCode = code;
+            bits = 0u;
+            for (uint32_t i = 4u; i + 4u <= codeSize; i += 8u)
+            {
+                uint32_t upper;
+                std::memcpy(&upper, code + i, 4u);
+                bits |= upper & 0x18000000u;
+            }
+        }
+        return (state.dBitEnabled && (bits & 0x10000000u)) || (state.tBitEnabled && (bits & 0x08000000u));
+    }
+    bool s_interpretOnly = false; // a verify run needs the interpreter itself, not a translated program
+    uint32_t (*s_kickPath1)(void *owner, uint32_t qwordAddress) = nullptr;
+
+    void submitPath1(PS2Memory *memory, GS *gs, const uint8_t *data, uint32_t bytes)
+    {
+        if (s_kickCapture)
+        {
+            s_kickCapture->packets.emplace_back(data, data + bytes);
+            if (!s_kickCapture->submit)
+                return;
+        }
+        if (memory)
+            memory->submitGifPacket(GifPathId::Path1, data, bytes);
+        else if (gs)
+            gs->processGIFPacket(data, bytes);
+    }
+
+    // PS2X_VU1_DUMP=file: raw record of the first runs of every program, for ps2x_vu1check. 16 KB of micro memory, then
+    // records: tag ('S'tart, 'R'esume, 'E'nd) | program hash << 8, pc, top, itop, vf, vi, data memory.
+    void dumpRun(const char *tag, const uint8_t *code, const uint8_t *data, const VU1State &st, uint32_t pc, uint32_t top, uint32_t itop)
+    {
+        static std::FILE *file = []() -> std::FILE * { const char *e = std::getenv("PS2X_VU1_DUMP"); return e ? std::fopen(e, "wb") : nullptr; }();
+        if (!file)
+            return;
+        static std::map<uint32_t, uint32_t> counts; // per program: 120 from its first runs, then every 50th run
+        const uint32_t program = uint32_t(ps2x::vu1::hashBytes(code, 0x200u)) << 8;
+        uint32_t &count = counts[program];
+        if (tag[0] != 'E')
+            ++count;
+        if (count > 20000u || (count > 120u && count % 400u >= 8u))
+            return;
+        static bool first = true;
+        if (first)
+            std::fwrite(code, 1, 16384, file);
+        first = false;
+        const uint32_t head[4] = {uint32_t(uint8_t(tag[0])) | program, pc, top, itop};
+        std::fwrite(head, 1, 16, file);
+        std::fwrite(st.vf, 1, 512, file);
+        for (int i = 0; i < 16; ++i) { const int32_t v = st.vi[i]; std::fwrite(&v, 1, 4, file); }
+        std::fwrite(data, 1, 16384, file);
+        std::fflush(file);
+    }
+
+    void clearXgkick(auto &kick)
+    {
+        // Leave the 64 KB packet buffer alone: only bytes below copiedBytes are ever read.
+        kick.sourceAddress = 0u;
+        kick.totalBytes = 0u;
+        kick.copiedBytes = 0u;
+        kick.currentTagEnd = 0u;
+        kick.cycleCredit = 0u;
+        kick.issueCycle = 0u;
+        kick.active = false;
+        kick.currentTagEop = false;
+    }
+
+    void reportVerifyMismatch(const char *program, const char *what, uint32_t index, uint64_t native, uint64_t interpreter)
+    {
+        static std::map<std::string, uint32_t> reports; // per kind, so a frequent one does not hide the others
+        if (reports[std::string(program) + what]++ < 100u)
+            std::fprintf(stderr, "[vu1-verify] MISMATCH %s %s[%u] native=%llx interp=%llx\n", program, what, index,
+                         (unsigned long long)native, (unsigned long long)interpreter);
     }
 }
 
@@ -61,6 +162,55 @@ uint8_t VU1Interpreter::vfReadLanes(const InstructionUsage &usage, uint8_t reg)
 VU1Interpreter::VU1Interpreter(Unit unit)
     : m_unit(unit)
 {
+    // PATH1 packet from VU data memory for native programs, with progressXgkick()'s error handling.
+    s_kickPath1 =
+             [](void *owner, uint32_t qwordAddress) -> uint32_t
+             {
+                 auto &self = *static_cast<VU1Interpreter *>(owner);
+                 const uint32_t size = self.m_activeVuDataSize;
+                 const uint32_t base = (qwordAddress * 16u) % size;
+                 uint32_t end = 0u;
+                 for (bool eop = false; !eop;)
+                 {
+                     if (end > XgkickPipeline::kBufferSize - 16u)
+                     {
+                         self.reportReservedInstruction(false, 0xFFFFFFFBu);
+                         return 0u;
+                     }
+                     uint64_t tagLo = 0;
+                     std::memcpy(&tagLo, self.m_activeVuData + (base + end) % size, sizeof(tagLo));
+                     const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
+                     const uint32_t format = static_cast<uint32_t>((tagLo >> 58) & 0x3u);
+                     uint32_t nreg = static_cast<uint32_t>((tagLo >> 60) & 0xFu);
+                     if (nreg == 0u)
+                         nreg = 16u;
+                     uint64_t bytes = 16u;
+                     if (format == 0u)
+                         bytes += static_cast<uint64_t>(nloop) * nreg * 16u;
+                     else if (format == 1u)
+                         bytes += ((static_cast<uint64_t>(nloop) * nreg + 1u) & ~1ull) * 8u;
+                     else
+                         bytes += static_cast<uint64_t>(nloop) * 16u;
+                     if (bytes > XgkickPipeline::kBufferSize - end)
+                     {
+                         self.reportReservedInstruction(false, 0xFFFFFFFBu);
+                         return 0u;
+                     }
+                     end += static_cast<uint32_t>(bytes);
+                     eop = ((tagLo >> 15) & 1u) != 0u;
+                 }
+                 if (base + end <= size)
+                 {
+                     submitPath1(self.m_activeMemory, self.m_activeGs, self.m_activeVuData + base, end);
+                 }
+                 else
+                 {
+                     for (uint32_t i = 0; i < end; i += 16u)
+                         std::memcpy(self.m_xgkick.packet.data() + i, self.m_activeVuData + (base + i) % size, 16u);
+                     submitPath1(self.m_activeMemory, self.m_activeGs, self.m_xgkick.packet.data(), end);
+                 }
+                 return end / 16u;
+             };
     reset();
 }
 
@@ -73,7 +223,7 @@ void VU1Interpreter::resetScheduler()
     m_vfWritePipeline = {};
     m_viWritePipeline = {};
     m_accWritePipeline = {};
-    m_xgkick = {};
+    clearXgkick(m_xgkick);
     m_vfReady = {};
     m_viReady = {};
     m_accReady = {};
@@ -244,6 +394,12 @@ bool VU1Interpreter::calculateFmacExactResult(uint32_t component,
         return operand(m_state.acc[lane]);
     };
 
+    // The multiplier rounds before the adder sees its result: the flags of a sum come from that.
+    const auto product = [](long double a, long double b)
+    {
+        return static_cast<long double>(static_cast<float>(a) * static_cast<float>(b));
+    };
+
     const long double q = operand(m_state.q);
     const long double i = operand(m_state.i);
 
@@ -254,9 +410,9 @@ bool VU1Interpreter::calculateFmacExactResult(uint32_t component,
         else if (op <= 0x07u)
             result = vs(component) - vt(op & 3u);
         else if (op <= 0x0Bu)
-            result = acc(component) + vs(component) * vt(op & 3u);
+            result = acc(component) + product(vs(component), vt(op & 3u));
         else if (op <= 0x0Fu)
-            result = acc(component) - vs(component) * vt(op & 3u);
+            result = acc(component) - product(vs(component), vt(op & 3u));
         else if (op >= 0x18u && op <= 0x1Bu)
             result = vs(component) * vt(op & 3u);
         else
@@ -273,31 +429,31 @@ bool VU1Interpreter::calculateFmacExactResult(uint32_t component,
                 result = vs(component) + q;
                 break;
             case 0x21u:
-                result = acc(component) + vs(component) * q;
+                result = acc(component) + product(vs(component), q);
                 break;
             case 0x22u:
                 result = vs(component) + i;
                 break;
             case 0x23u:
-                result = acc(component) + vs(component) * i;
+                result = acc(component) + product(vs(component), i);
                 break;
             case 0x24u:
                 result = vs(component) - q;
                 break;
             case 0x25u:
-                result = acc(component) - vs(component) * q;
+                result = acc(component) - product(vs(component), q);
                 break;
             case 0x26u:
                 result = vs(component) - i;
                 break;
             case 0x27u:
-                result = acc(component) - vs(component) * i;
+                result = acc(component) - product(vs(component), i);
                 break;
             case 0x28u:
                 result = vs(component) + vt(component);
                 break;
             case 0x29u:
-                result = acc(component) + vs(component) * vt(component);
+                result = acc(component) + product(vs(component), vt(component));
                 break;
             case 0x2Au:
                 result = vs(component) * vt(component);
@@ -306,7 +462,7 @@ bool VU1Interpreter::calculateFmacExactResult(uint32_t component,
                 result = vs(component) - vt(component);
                 break;
             case 0x2Du:
-                result = acc(component) - vs(component) * vt(component);
+                result = acc(component) - product(vs(component), vt(component));
                 break;
             case 0x2Eu:
             {
@@ -314,7 +470,7 @@ bool VU1Interpreter::calculateFmacExactResult(uint32_t component,
                 static constexpr uint8_t right[4] = {2u, 0u, 1u, 3u};
                 result = component == 3u
                              ? 0.0L
-                             : acc(component) - vs(left[component]) * vt(right[component]);
+                             : acc(component) - product(vs(left[component]), vt(right[component]));
                 break;
             }
             default:
@@ -329,9 +485,9 @@ bool VU1Interpreter::calculateFmacExactResult(uint32_t component,
     else if (special <= 0x07u)
         result = vs(component) - vt(special & 3u);
     else if (special <= 0x0Bu)
-        result = acc(component) + vs(component) * vt(special & 3u);
+        result = acc(component) + product(vs(component), vt(special & 3u));
     else if (special <= 0x0Fu)
-        result = acc(component) - vs(component) * vt(special & 3u);
+        result = acc(component) - product(vs(component), vt(special & 3u));
     else if (special >= 0x18u && special <= 0x1Bu)
         result = vs(component) * vt(special & 3u);
     else
@@ -348,31 +504,31 @@ bool VU1Interpreter::calculateFmacExactResult(uint32_t component,
             result = vs(component) + q;
             break;
         case 0x21u:
-            result = acc(component) + vs(component) * q;
+            result = acc(component) + product(vs(component), q);
             break;
         case 0x22u:
             result = vs(component) + i;
             break;
         case 0x23u:
-            result = acc(component) + vs(component) * i;
+            result = acc(component) + product(vs(component), i);
             break;
         case 0x24u:
             result = vs(component) - q;
             break;
         case 0x25u:
-            result = acc(component) - vs(component) * q;
+            result = acc(component) - product(vs(component), q);
             break;
         case 0x26u:
             result = vs(component) - i;
             break;
         case 0x27u:
-            result = acc(component) - vs(component) * i;
+            result = acc(component) - product(vs(component), i);
             break;
         case 0x28u:
             result = vs(component) + vt(component);
             break;
         case 0x29u:
-            result = acc(component) + vs(component) * vt(component);
+            result = acc(component) + product(vs(component), vt(component));
             break;
         case 0x2Au:
             result = vs(component) * vt(component);
@@ -381,7 +537,7 @@ bool VU1Interpreter::calculateFmacExactResult(uint32_t component,
             result = vs(component) - vt(component);
             break;
         case 0x2Du:
-            result = acc(component) - vs(component) * vt(component);
+            result = acc(component) - product(vs(component), vt(component));
             break;
         case 0x2Eu:
         {
@@ -919,10 +1075,7 @@ void VU1Interpreter::finishXgkick()
     if (!m_xgkick.active)
         return;
 
-    if (m_activeMemory)
-        m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
-    else if (m_activeGs)
-        m_activeGs->processGIFPacket(m_xgkick.packet.data(), m_xgkick.totalBytes);
+    submitPath1(m_activeMemory, m_activeGs, m_xgkick.packet.data(), m_xgkick.totalBytes);
     m_xgkick.active = false;
 }
 
@@ -932,7 +1085,7 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
         return;
 
     const uint32_t sourceAddress = (qwordAddress * 16u) % m_activeVuDataSize;
-    m_xgkick = {};
+    clearXgkick(m_xgkick);
     m_xgkick.active = true;
     m_xgkick.sourceAddress = sourceAddress;
     m_xgkick.cycleCredit = 1u; // XGKICK's issue cycle counts toward PATH1.
@@ -1605,7 +1758,151 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
     m_state.vf[0][1] = 0.0f;
     m_state.vf[0][2] = 0.0f;
     m_state.vf[0][3] = 1.0f;
-    run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
+
+    const ps2x::vu1::Program *program =
+        m_unit == Unit::VU1 && memory && dataSize != 0u && (dataSize & (dataSize - 1u)) == 0u
+            ? ps2x::vu1::findProgram(vuCode, codeSize, memory->getVU1CodeGeneration(), m_state.pc)
+            : nullptr;
+    const bool log = m_unit == Unit::VU1 && memory && ps2x::vu1::logEnabled();
+    if (m_unit == Unit::VU1)
+        dumpRun("S", vuCode, vuData, m_state, m_state.pc, top, itop);
+    const uint32_t entryPc = m_state.pc;
+    const uint64_t entryCycle = m_cycle;
+    std::chrono::steady_clock::time_point start{};
+    if (log)
+        start = std::chrono::steady_clock::now();
+
+    // Native code ignores D/T halts and a short budget; leave those to the interpreter.
+    if (!program || mayHalt(m_state, vuCode, codeSize, memory->getVU1CodeGeneration()) || maxCycles < 65536u)
+    {
+        run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
+        if (m_unit == Unit::VU1)
+            dumpRun("E", vuCode, vuData, m_state, m_state.pc, top, itop);
+    }
+    else
+    {
+        m_activeVuData = vuData;
+        m_activeVuDataSize = dataSize;
+        m_activeGs = &gs;
+        m_activeMemory = memory;
+        using ps2x::vu1::Invocation;
+        Invocation invocation{
+            *program,
+            {m_state, vuData, dataSize, this,
+             s_kickPath1},
+            [](Invocation &call)
+            {
+                static_cast<VU1Interpreter *>(call.context.owner)
+                    ->run(call.code, call.codeSize, call.context.data, call.context.dataSize,
+                          *static_cast<GS *>(call.gs), static_cast<PS2Memory *>(call.memory), call.maxCycles);
+            },
+            [](Invocation &call)
+            {
+                auto &self = *static_cast<VU1Interpreter *>(call.context.owner);
+                // The interpreter rounds toward zero here, including while the GS consumes a kick.
+                const unsigned int control = _mm_getcsr();
+                _mm_setcsr(control | _MM_ROUND_TOWARD_ZERO);
+                self.m_cycle += call.program.native(call.context);
+                _mm_setcsr(control);
+                self.m_state.cycles = self.m_cycle;
+            },
+            [](Invocation &call)
+            {
+                auto &self = *static_cast<VU1Interpreter *>(call.context.owner);
+                const char *name = call.program.name;
+                const VU1State before = self.m_state;
+                const uint64_t cycleBefore = self.m_cycle;
+                const uint32_t clipBefore = self.m_workingClip;
+                const std::vector<uint8_t> dataBefore(call.context.data, call.context.data + call.context.dataSize);
+
+                KickCapture nativeKicks;
+                nativeKicks.submit = false;
+                s_kickCapture = &nativeKicks;
+                call.native(call);
+                const VU1State nativeState = self.m_state;
+                const uint64_t nativeCycle = self.m_cycle;
+                const uint32_t nativeClip = self.m_workingClip;
+                const bool nativeStop = self.m_stopRequested;
+                const std::vector<uint8_t> nativeData(call.context.data, call.context.data + call.context.dataSize);
+
+                self.m_state = before;
+                self.m_cycle = cycleBefore;
+                self.m_workingClip = clipBefore;
+                self.m_stopRequested = false;
+                std::memcpy(call.context.data, dataBefore.data(), dataBefore.size());
+
+                KickCapture interpreterKicks;
+                s_kickCapture = &interpreterKicks;
+                s_interpretOnly = true;
+                call.interpret(call);
+                s_interpretOnly = false;
+                s_kickCapture = nullptr;
+
+                uint64_t mismatches = 0;
+                const auto check = [&](const char *what, uint32_t index, uint64_t a, uint64_t b)
+                {
+                    if (a != b)
+                    {
+                        ++mismatches;
+                        reportVerifyMismatch(name, what, index, a, b);
+                    }
+                };
+                const auto checkWords = [&](const char *what, const void *a, const void *b, uint32_t words)
+                {
+                    for (uint32_t i = 0; i < words; ++i)
+                    {
+                        uint32_t wordA, wordB;
+                        std::memcpy(&wordA, static_cast<const uint8_t *>(a) + i * 4u, 4u);
+                        std::memcpy(&wordB, static_cast<const uint8_t *>(b) + i * 4u, 4u);
+                        check(what, i, wordA, wordB);
+                    }
+                };
+                const VU1State &st = self.m_state;
+                checkWords("vf", nativeState.vf, st.vf, 128u);
+                checkWords("vi", nativeState.vi, st.vi, 16u);
+                checkWords("acc", nativeState.acc, st.acc, 4u);
+                checkWords("q", &nativeState.q, &st.q, 1u);
+                checkWords("p", &nativeState.p, &st.p, 1u);
+                checkWords("i", &nativeState.i, &st.i, 1u);
+                check("r", 0u, nativeState.r, st.r);
+                check("pc", 0u, nativeState.pc, st.pc);
+                check("mac", 0u, nativeState.mac, st.mac);
+                check("status", 0u, nativeState.status, st.status);
+                check("clip", 0u, nativeState.clip, st.clip);
+                check("workingClip", 0u, nativeClip, self.m_workingClip);
+                check("cycles", 0u, nativeState.cycles, st.cycles);
+                check("cycle", 0u, nativeCycle, self.m_cycle);
+                check("ebit", 0u, nativeState.ebit, st.ebit);
+                check("branchPending", 0u, nativeState.branchPending, st.branchPending);
+                check("halt", 0u, nativeState.haltAfterDelaySlot, st.haltAfterDelaySlot);
+                check("stopped", 0u, nativeState.stoppedByD * 2u + nativeState.stoppedByT, st.stoppedByD * 2u + st.stoppedByT);
+                check("stopRequested", 0u, nativeStop, self.m_stopRequested);
+                checkWords("data", nativeData.data(), call.context.data, call.context.dataSize / 4u);
+                check("kicks", 0u, nativeKicks.packets.size(), interpreterKicks.packets.size());
+                if (nativeKicks.packets != interpreterKicks.packets)
+                {
+                    ++mismatches;
+                    reportVerifyMismatch(name, "packet bytes", 0u, 0u, 0u);
+                }
+
+                static uint64_t runs = 0, failed = 0, packets = 0;
+                ++runs;
+                failed += mismatches != 0u;
+                packets += interpreterKicks.packets.size();
+                if (runs % 10000u == 0u)
+                    std::fprintf(stderr, "[vu1-verify] runs=%llu mismatched=%llu packets=%llu\n",
+                                 (unsigned long long)runs, (unsigned long long)failed, (unsigned long long)packets);
+            },
+            vuCode, codeSize, maxCycles, &gs, memory};
+        program->run(invocation);
+    }
+
+    if (log)
+    {
+        const std::chrono::duration<double, std::micro> elapsed = std::chrono::steady_clock::now() - start;
+        ps2x::vu1::logEntry(vuCode, codeSize, memory->getVU1CodeGeneration(), entryPc, false, 0u,
+                            m_cycle - entryCycle, elapsed.count());
+    }
 }
 
 void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
@@ -1617,7 +1914,22 @@ void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
     m_state.itop = itop;
     m_state.stoppedByD = false;
     m_state.stoppedByT = false;
+    if (m_unit == Unit::VU1)
+        dumpRun("R", vuCode, vuData, m_state, m_state.pc, top, itop);
+    if (m_unit == Unit::VU1 && memory && ps2x::vu1::logEnabled())
+    {
+        const uint32_t entryPc = m_state.pc;
+        const uint64_t entryCycle = m_cycle;
+        const auto start = std::chrono::steady_clock::now();
+        run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
+        const std::chrono::duration<double, std::micro> elapsed = std::chrono::steady_clock::now() - start;
+        ps2x::vu1::logEntry(vuCode, codeSize, memory->getVU1CodeGeneration(), entryPc, true, 0u,
+                            m_cycle - entryCycle, elapsed.count());
+        return;
+    }
     run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
+    if (m_unit == Unit::VU1)
+        dumpRun("E", vuCode, vuData, m_state, m_state.pc, top, itop);
 }
 
 void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
@@ -1629,8 +1941,119 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     m_activeGs = &gs;
     m_activeMemory = memory;
 
+    if (m_unit == Unit::VU1 && memory && dataSize == 0x4000u && maxCycles >= 65536u && !s_interpretOnly &&
+        !mayHalt(m_state, vuCode, codeSize, memory->getVU1CodeGeneration()))
+    {
+        const ps2x::vu1::AutoProgram *program =
+            ps2x::vu1::findAuto(vuCode, codeSize, memory->getVU1CodeGeneration(), m_state.pc);
+        if (program)
+        {
+            // PS2X_VU1_VERIFY=1 checks every program, =<name> only that one.
+            static const char *const verifyOnly = std::getenv("PS2X_VU1_VERIFY");
+            const bool verify = ps2x::vu1::verifyEnabled() &&
+                                (std::strcmp(verifyOnly, "1") == 0 || std::strcmp(verifyOnly, program->name) == 0);
+            const VU1State before = m_state;
+            const uint64_t cycleBefore = m_cycle;
+            std::vector<uint8_t> dataBefore;
+            KickCapture nativeKicks;
+            if (verify)
+            {
+                dataBefore.assign(vuData, vuData + dataSize);
+                nativeKicks.submit = false;
+                s_kickCapture = &nativeKicks;
+            }
+            const unsigned int control = _mm_getcsr();
+            _mm_setcsr(control | _MM_ROUND_TOWARD_ZERO | 0x8040u); // FTZ | DAZ
+            ps2x::vu1::NativeContext context{m_state, vuData, dataSize, this, s_kickPath1};
+            ps2x::vu1::autoBailed = false;
+            m_cycle += program->run(context);
+            _mm_setcsr(control);
+            resetScheduler();
+            m_state.cycles = m_cycle;
+            if (!verify)
+            {
+                if (!ps2x::vu1::autoBailed)
+                    return;
+                static uint32_t reports = 0;
+                if (reports++ < 20u)
+                    std::fprintf(stderr, "[vu1] %s left translated code at pc=0x%04x\n", program->name, m_state.pc);
+            }
+            else
+            {
+                const VU1State nativeState = m_state;
+                const std::vector<uint8_t> nativeData(vuData, vuData + dataSize);
+                m_state = before;
+                m_cycle = cycleBefore;
+                std::memcpy(vuData, dataBefore.data(), dataSize);
+                resetScheduler();
+                KickCapture kicks;
+                s_kickCapture = &kicks;
+                static bool inVerify = false;
+                if (!inVerify)
+                {
+                    inVerify = true;
+                    run(vuCode, codeSize, vuData, dataSize, gs, memory, 65535u);
+                    inVerify = false;
+                }
+                s_kickCapture = nullptr;
+                const bool bailed = ps2x::vu1::autoBailed;
+                uint64_t mismatches = 0;
+                const auto check = [&](const char *what, const void *a, const void *b, uint32_t words)
+                {
+                    for (uint32_t i = 0; i < words; ++i)
+                    {
+                        uint32_t x, y;
+                        std::memcpy(&x, static_cast<const uint8_t *>(a) + i * 4u, 4u);
+                        std::memcpy(&y, static_cast<const uint8_t *>(b) + i * 4u, 4u);
+                        if (x != y)
+                        {
+                            ++mismatches;
+                            reportVerifyMismatch(program->name, what, i, x, y);
+                        }
+                    }
+                };
+                if (bailed)
+                    reportVerifyMismatch(program->name, "bail", nativeState.pc, before.pc, 0u);
+                else
+                {
+                    check("vf", nativeState.vf, m_state.vf, 128u);
+                    check("vi", nativeState.vi, m_state.vi, 16u);
+                    check("acc", nativeState.acc, m_state.acc, 4u);
+                    check("q", &nativeState.q, &m_state.q, 1u);
+                    check("p", &nativeState.p, &m_state.p, 1u);
+                    check("pc", &nativeState.pc, &m_state.pc, 1u);
+                    check("clip", &nativeState.clip, &m_state.clip, 1u);
+                    check("data", nativeData.data(), vuData, dataSize / 4u);
+                    if (nativeKicks.packets != kicks.packets)
+                    {
+                        ++mismatches;
+                        reportVerifyMismatch(program->name, "packets", before.pc, nativeKicks.packets.size(), kicks.packets.size());
+                        for (size_t k = 0; k < std::min(nativeKicks.packets.size(), kicks.packets.size()); ++k)
+                        {
+                            const auto &x = nativeKicks.packets[k], &y = kicks.packets[k];
+                            for (size_t i = 0; i < std::max(x.size(), y.size()); ++i)
+                                if (i >= x.size() || i >= y.size() || x[i] != y[i])
+                                {
+                                    reportVerifyMismatch(program->name, "packet byte", uint32_t(k), i, x.size());
+                                    break;
+                                }
+                        }
+                    }
+                }
+                static uint64_t runs = 0, failed = 0;
+                ++runs;
+                failed += mismatches != 0u;
+                if (runs % 2000u == 0u)
+                    std::fprintf(stderr, "[vu1-verify] auto runs=%llu mismatched=%llu\n", (unsigned long long)runs, (unsigned long long)failed);
+                return;
+            }
+        }
+    }
+
     const int previousRoundingMode = std::fegetround();
+    const unsigned int interpreterControl = _mm_getcsr();
     const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
+    _mm_setcsr(_mm_getcsr() | 0x8040u); // denormal operands and results are zero (FTZ | DAZ)
     const uint64_t budgetEnd = m_cycle + maxCycles;
     bool programEnded = false;
     while (m_cycle < budgetEnd && !m_stopRequested)
@@ -1835,4 +2258,5 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     m_state.cycles = m_cycle;
     if (useVuRounding && previousRoundingMode != -1)
         std::fesetround(previousRoundingMode);
+    _mm_setcsr(interpreterControl);
 }

@@ -293,6 +293,17 @@ public:
     [[nodiscard]] ps2x::iop::ModuleLoadResult loadIopModule(std::string_view path, const void *arguments = nullptr, uint32_t argumentSize = 0);
     [[nodiscard]] ps2x::iop::ModuleLoadResult loadIopModuleBuffer(uint32_t guestAddress, const void *arguments = nullptr, uint32_t argumentSize = 0);
     [[nodiscard]] bool stopIopModule(int32_t moduleId, int32_t *result = nullptr);
+    // A game that replaces an IOP module natively (e.g. its sound driver) lists its file name here ("LIBSD.IRX",
+    // case-insensitive). Loading it then succeeds with an id from kNativeIopModuleBase up, and nothing runs on the IOP.
+    static constexpr int32_t kNativeIopModuleBase = 0x100;
+    void provideIopModuleNatively(std::string fileName);
+    [[nodiscard]] bool isNativeIopModule(std::string_view path) const;
+    // A SIF RPC server that runs on the host in place of an IOP module's. Binds to the SID succeed at once, and every
+    // call to it goes here instead of the IOP. The server writes its reply into request.receive itself.
+    using NativeRpcServer = std::function<ps2x::iop::RpcResult(uint8_t *rdram, const ps2x::iop::RpcRequest &request)>;
+    void provideRpcServerNatively(uint32_t sid, NativeRpcServer server);
+    // Runs the EE handler registered for a SIF command (sceSifAddCmdHandler), as an IOP module's sceSifSendCmd would.
+    bool sendSifCommandToEe(uint32_t commandId, const void *packet, size_t packetSize);
     [[nodiscard]] ps2x::iop::DebugSnapshot iopDebugSnapshot() const;
     uint32_t allocateIopMemory(uint32_t size, uint32_t alignment = 16u);
     bool freeIopMemory(uint32_t address);
@@ -383,7 +394,16 @@ public:
     uint32_t guestHeapBase() const;
     uint32_t guestHeapEnd() const;
     uint32_t guestHeapLimit() const;
+    // Opt-in split for games whose own malloc/sbrk manages the SetupHeap range:
+    // the runtime allocator (guestMalloc) is confined to the top `bytes` of the heap
+    // and the game sees [gameHeapBase, gameHeapLimit) via SetupHeap/EndOfHeap.
+    // 0 (default) keeps the shared-range behaviour.
+    void setReservedRuntimeHeap(uint32_t bytes);
+    uint32_t gameHeapBase() const;
+    uint32_t gameHeapLimit() const;
     uint32_t reserveAsyncCallbackStack(uint32_t size, uint32_t alignment = 16u);
+    // Keep callback stacks above `floor` (SetupThread passes the main thread's stack top).
+    void raiseAsyncCallbackStackFloor(uint32_t floor);
 
     void drainCompletedDmacHandlers(uint8_t *rdram);
 
@@ -394,6 +414,7 @@ public:
     const EeScheduler &eeScheduler() const;
     void postEeEvent(EeEvent event);
     bool eeCheckpointDue(uint32_t cycles = 32u) noexcept;
+    void eeChargeCycles(uint32_t cycles) noexcept; // time passes, but nothing is switched here
     [[noreturn]] void eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc);
 
     struct EeExitHandlerRegistration
@@ -488,11 +509,15 @@ private:
     friend class EeScheduler;
 
 private:
+    friend struct PS2SaveStateAccess; // ps2_savestate.cpp
     PS2Memory m_memory;
     GifArbiter m_gifArbiter;
     GS m_gs;
     std::unique_ptr<PS2IopHostAdapter> m_iopHost;
     std::unique_ptr<ps2x::iop::IopSubsystem> m_iopSubsystem;
+    std::vector<std::string> m_nativeIopModules; // upper-case file names, see provideIopModuleNatively()
+    int32_t m_nextNativeIopModuleId = kNativeIopModuleBase;
+    std::unordered_map<uint32_t, NativeRpcServer> m_nativeRpcServers; // by SID, see provideRpcServerNatively()
     PS2AudioBackend m_audioBackend;
     PSPadBackend m_padBackend;
     PS2RomDevice m_romDevice;
@@ -513,6 +538,9 @@ private:
     uint32_t m_guestHeapLimit = PS2_RAM_SIZE;
     uint32_t m_guestHeapSuggestedBase = 0x00100000u;
     bool m_guestHeapConfigured = false;
+    uint32_t m_reservedRuntimeHeapBytes = 0u;
+    uint32_t m_gameHeapBase = 0x00100000u;
+    uint32_t m_gameHeapLimit = PS2_RAM_SIZE;
     uint32_t m_asyncCallbackStackFloor = 0x01F00000u;
     uint32_t m_asyncCallbackStackTop = PS2_RAM_SIZE;
 

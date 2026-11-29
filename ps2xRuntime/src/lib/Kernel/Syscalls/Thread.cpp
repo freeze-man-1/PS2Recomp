@@ -122,6 +122,17 @@ namespace ps2_syscalls
                                   bool interruptSafe)
         {
             EeScheduler &ee = scheduler(rdram, ctx, runtime);
+            // Yield loops (`while (!ready) RotateThreadReadyQueue(prio);`) burn real EE time on
+            // hardware, but here each iteration costs a host context switch while charging almost
+            // no guest cycles, so VBlank (gated on eeCycle) crawled at ~7 Hz during movie playback.
+            // Charge a realistic per-yield cost; host pacing still caps VBlank at real time.
+            // A yield costs ~10-30 us of host time (thread hand-off); charge more than that so
+            // yield-bound loops keep guest time at wall-clock speed.
+            constexpr uint32_t kYieldCycles = 50000u; // ~170 us at 294.912 MHz
+            if (!interruptSafe)
+            {
+                ee.accountCycles(kYieldCycles);
+            }
             const int result = ee.rotateReadyQueue(static_cast<int>(getRegU32(ctx, 4)), interruptSafe);
             setReturnS32(ctx, result);
             ee.transferIfRequested(interruptSafe);
@@ -180,8 +191,16 @@ namespace ps2_syscalls
         setReturnS32(ctx, KE_OK);
     }
 
-    void InitThread(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    void InitThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        // libkernel's InitThread() (called from crt0) ends with
+        // ChangeThreadPriority(GetThreadId(), 1). Games rely on the main thread sharing
+        // priority 1 with their worker threads: e.g. the SDK playpss loop yields with
+        // RotateThreadReadyQueue(1), which never yields a priority-0 main thread and
+        // starves the priority-1 decode thread forever.
+        EeScheduler &ee = scheduler(rdram, ctx, runtime);
+        int oldPriority = 0;
+        ee.changePriority(EeScheduler::kMainThreadId, 1, false, oldPriority);
         setReturnS32(ctx, EeScheduler::kMainThreadId);
     }
 

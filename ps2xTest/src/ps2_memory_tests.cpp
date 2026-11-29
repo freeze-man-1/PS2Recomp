@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#include <string>
 
 namespace
 {
@@ -31,6 +32,120 @@ namespace
         const size_t pos = dst.size();
         dst.resize(pos + sizeof(uint32_t));
         std::memcpy(dst.data() + pos, &value, sizeof(uint32_t));
+    }
+    void appendVifU64(std::vector<uint8_t> &dst, uint64_t value)
+    {
+        const size_t pos = dst.size();
+        dst.resize(pos + 8u);
+        std::memcpy(dst.data() + pos, &value, 8u);
+    }
+    uint64_t makeGifTagForVif(uint16_t nloop, uint8_t flg, uint8_t nreg, bool eop)
+    {
+        return static_cast<uint64_t>(nloop & 0x7FFFu) | (eop ? (1ull << 15) : 0ull) | (static_cast<uint64_t>(flg & 3u) << 58) |
+               (static_cast<uint64_t>(nreg & 0xFu) << 60);
+    }
+
+    // A VIF1 stream that uses every command the parser handles, with data in all unpack formats.
+    std::vector<uint8_t> buildMixedVifStream()
+    {
+        std::vector<uint8_t> v;
+        auto word = [&](uint32_t w) { appendU32(v, w); };
+        uint32_t seed = 12345u;
+        auto rnd = [&]() { seed = seed * 1103515245u + 12345u; return seed >> 8; };
+        auto bytes = [&](uint32_t n) { for (uint32_t i = 0; i < n; ++i) v.push_back(static_cast<uint8_t>(rnd())); };
+        word(makeVifCmd(0x00u, 0u, 0u));           // NOP
+        word(makeVifCmd(0x01u, 0u, 0x0404u));      // STCYCL cl=4 wl=4
+        word(makeVifCmd(0x03u, 0u, 0x20u));        // BASE
+        word(makeVifCmd(0x02u, 0u, 0x40u));        // OFFSET
+        word(makeVifCmd(0x04u, 0u, 0x15u));        // ITOP
+        word(makeVifCmd(0x6Cu, 7u, 0x0010u));      // UNPACK V4-32, 7 vectors
+        bytes(7u * 16u);
+        word(makeVifCmd(0x68u, 5u, 0x8030u));      // UNPACK V3-32 relative to TOPS
+        bytes(5u * 12u);
+        word(makeVifCmd(0x65u, 9u, 0x4050u));      // UNPACK V2-16 zero-extended
+        bytes(9u * 4u);
+        word(makeVifCmd(0x65u, 3u, 0x0060u));      // UNPACK V2-16 sign-extended
+        bytes(3u * 4u);
+        word(makeVifCmd(0x6Eu, 6u, 0x0070u));      // UNPACK V4-8 (6 * 4 bytes)
+        bytes(6u * 4u);
+        word(makeVifCmd(0x62u, 5u, 0x0080u));      // UNPACK S-8, padded to a word
+        bytes(5u);
+        v.resize((v.size() + 3u) & ~size_t(3u), 0u);
+        word(makeVifCmd(0x20u, 0u, 0u));           // STMASK
+        word(0x1B6C9E4Du);
+        word(makeVifCmd(0x30u, 0u, 0u));           // STROW
+        bytes(16u);
+        word(makeVifCmd(0x31u, 0u, 0u));           // STCOL
+        bytes(16u);
+        word(makeVifCmd(0x05u, 0u, 1u));           // STMOD add row
+        word(makeVifCmd(0x7Cu, 4u, 0x0090u));      // UNPACK V4-32 masked
+        bytes(4u * 16u);
+        word(makeVifCmd(0x05u, 0u, 0u));
+        word(makeVifCmd(0x01u, 0u, 0x0402u));      // STCYCL cl=2 wl=4 (fill writes)
+        word(makeVifCmd(0x6Cu, 8u, 0x00A0u));
+        bytes(4u * 16u);
+        word(makeVifCmd(0x01u, 0u, 0x0101u));
+        word(makeVifCmd(0x4Au, 6u, 0x0010u));      // MPG 6 instructions at 0x80
+        bytes(6u * 8u);
+        word(makeVifCmd(0x14u, 0u, 0x0002u));      // MSCAL
+        word(makeVifCmd(0x06u, 0u, 0x8000u));      // MSKPATH3 mask
+        word(makeVifCmd(0x00u, 0u, 0u));
+        word(makeVifCmd(0x06u, 0u, 0x0000u));      // MSKPATH3 unmask, look-ahead over NOP/FLUSH
+        word(makeVifCmd(0x00u, 0u, 0u));
+        word(makeVifCmd(0x11u, 0u, 0u));
+        word(makeVifCmd(0x00u, 0u, 0u));
+        word(makeVifCmd(0x50u, 0u, 3u));           // DIRECT: one A+D packet
+        appendVifU64(v, makeGifTagForVif(2u, 0u, 1u, true));
+        appendVifU64(v, 0x0Eull);
+        appendVifU64(v, 0x1234ull); appendVifU64(v, 0x47ull);
+        appendVifU64(v, 0x5678ull); appendVifU64(v, 0x4Cull);
+        word(makeVifCmd(0x00u, 0u, 0u));
+        word(makeVifCmd(0x00u, 0u, 0u));
+        word(makeVifCmd(0x00u, 0u, 0u));
+        word(makeVifCmd(0x51u, 0u, 2u));           // DIRECTHL: an IMAGE tag whose data follows in the stream
+        appendVifU64(v, makeGifTagForVif(4u, 2u, 0u, true));
+        appendVifU64(v, 0ull);
+        bytes(16u);
+        bytes(3u * 16u);                           // the rest of the image (pending PATH2 data)
+        word(makeVifCmd(0x15u, 0u, 0x0004u));      // MSCALF
+        word(makeVifCmd(0x17u, 0u, 0u));           // MSCNT
+        word(makeVifCmd(0x6Cu, 3u, 0x00F0u));      // a last unpack
+        bytes(3u * 16u);
+        return v;
+    }
+
+    struct VifRunResult
+    {
+        std::vector<uint8_t> vuData, vuCode, regs;
+        std::string gif, calls;
+    };
+
+    VifRunResult runVifStream(const std::vector<uint8_t> &stream, const std::vector<uint32_t> &cuts)
+    {
+        PS2Memory mem;
+        mem.initialize();
+        std::memset(mem.getVU1Data(), 0xCD, PS2_VU1_DATA_SIZE);
+        std::memset(mem.getVU1Code(), 0, PS2_VU1_CODE_SIZE);
+        VifRunResult r;
+        mem.setGifPacketCallback([&](const uint8_t *d, uint32_t n) {
+            r.gif += std::to_string(n) + ":";
+            r.gif.append(reinterpret_cast<const char *>(d), n);
+        });
+        mem.setVu1MscalCallback([&](uint32_t pc, uint32_t top, uint32_t itop) { r.calls += "cal " + std::to_string(pc) + " " + std::to_string(top) + " " + std::to_string(itop) + ";"; });
+        std::vector<PS2Memory::VifSegment> segs;
+        uint32_t at = 0u;
+        for (uint32_t cut : cuts)
+        {
+            segs.push_back({stream.data() + at, cut - at});
+            at = cut;
+        }
+        segs.push_back({stream.data() + at, static_cast<uint32_t>(stream.size()) - at});
+        mem.processVIF1Segments(segs.data(), segs.size());
+        r.vuData.assign(mem.getVU1Data(), mem.getVU1Data() + PS2_VU1_DATA_SIZE);
+        r.vuCode.assign(mem.getVU1Code(), mem.getVU1Code() + PS2_VU1_CODE_SIZE);
+        r.regs.resize(sizeof(VIFRegisters));
+        std::memcpy(r.regs.data(), &mem.vif1_regs, sizeof(VIFRegisters));
+        return r;
     }
 
     void appendU64(std::vector<uint8_t> &dst, uint64_t value)
@@ -378,6 +493,41 @@ void register_ps2_memory_tests()
             t.Equals(static_cast<uint32_t>(rdram[1u]), 0x66u, "write byte 5 should wrap to address 1");
             t.Equals(static_cast<uint32_t>(rdram[2u]), 0x77u, "write byte 6 should wrap to address 2");
             t.Equals(static_cast<uint32_t>(rdram[3u]), 0x88u, "write byte 7 should wrap to address 3");
+        });
+
+        tc.Run("VIF1 stream in pieces parses exactly like the joined stream", [](TestCase &t)
+        {
+            const std::vector<uint8_t> stream = buildMixedVifStream();
+            const uint32_t size = static_cast<uint32_t>(stream.size());
+            const VifRunResult whole = runVifStream(stream, {});
+            t.IsTrue(!whole.gif.empty() && !whole.calls.empty(), "the stream should send GIF data and start programs");
+            std::vector<std::vector<uint32_t>> layouts;
+            std::vector<uint32_t> every8, odd;
+            for (uint32_t c = 8u; c < size; c += 8u)
+                every8.push_back(c);
+            layouts.push_back(every8);
+            uint32_t seed = 7u;
+            for (uint32_t c = 1u; c < size;)
+            {
+                odd.push_back(c);
+                seed = seed * 1103515245u + 12345u;
+                c += 1u + (seed >> 16) % 37u;
+            }
+            layouts.push_back(odd);
+            std::vector<uint32_t> each;
+            for (uint32_t c = 1u; c < size; ++c)
+                each.push_back(c);
+            layouts.push_back(each);
+            for (size_t i = 0; i < layouts.size(); ++i)
+            {
+                const VifRunResult split = runVifStream(stream, layouts[i]);
+                const std::string name = "layout " + std::to_string(i) + ": ";
+                t.IsTrue(split.vuData == whole.vuData, name + "VU1 data memory should match");
+                t.IsTrue(split.vuCode == whole.vuCode, name + "VU1 code memory should match");
+                t.IsTrue(split.regs == whole.regs, name + "VIF1 registers should match");
+                t.IsTrue(split.gif == whole.gif, name + "GIF packets should match");
+                t.IsTrue(split.calls == whole.calls, name + "program starts should match");
+            }
         });
 
         tc.Run("VIF MPG num zero uploads 256 instructions", [](TestCase &t)
@@ -930,6 +1080,9 @@ void register_ps2_memory_tests()
                 packetA[i] = static_cast<uint8_t>(0x10u + i);
                 packetB[i] = static_cast<uint8_t>(0x40u + i);
             }
+            // The queue is released one GS packet at a time: each needs a GIFtag (NLOOP 0, EOP).
+            packetA[0] = packetB[0] = 0x00u;
+            packetA[1] = packetB[1] = 0x80u;
 
             const uint32_t setMask = makeVifCmd(0x06u, 0u, 0x8000u);
             mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&setMask), sizeof(setMask));
@@ -943,15 +1096,8 @@ void register_ps2_memory_tests()
             mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&clearMask), sizeof(clearMask));
 
             t.Equals(captured.size(), static_cast<size_t>(2u), "unmask should flush queued PATH3 packets");
-            bool firstOk = true;
-            bool secondOk = true;
-            for (uint32_t i = 0; i < 16u; ++i)
-            {
-                if (captured[0][i] != static_cast<uint8_t>(0x10u + i))
-                    firstOk = false;
-                if (captured[1][i] != static_cast<uint8_t>(0x40u + i))
-                    secondOk = false;
-            }
+            const bool firstOk = captured.size() == 2u && captured[0] == packetA;
+            const bool secondOk = captured.size() == 2u && captured[1] == packetB;
             t.IsTrue(firstOk, "first queued PATH3 packet should flush in-order");
             t.IsTrue(secondOk, "second queued PATH3 packet should flush in-order");
         });

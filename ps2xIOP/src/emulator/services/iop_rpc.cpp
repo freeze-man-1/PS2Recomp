@@ -7,8 +7,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <vector>
 
 namespace ps2x::iop::detail
@@ -244,9 +247,20 @@ namespace ps2x::iop::detail
             m_kernel.sleepCurrent(cpu);
             setV0(0);
             return true;
-        case 23:
+        case 23: // sceSifGetOtherData(rd, eeSource, iopDest, size, mode): the IOP pulls EE memory (a blocking copy here)
+        {
+            const uint32_t source = cpu.gpr[5];
+            const uint32_t destination = IopMemory::physicalAddress(cpu.gpr[6]);
+            const int32_t size = static_cast<int32_t>(cpu.gpr[7]);
+            if (size > 0 && destination < IopMemory::RamSize && static_cast<uint32_t>(size) <= IopMemory::RamSize - destination)
+            {
+                std::vector<uint8_t> data(static_cast<size_t>(size));
+                if (m_host.readGuest(source, data.data(), data.size()))
+                    (void)m_memory.writeRam(destination, data.data(), data.size());
+            }
             setV0(0);
             return true;
+        }
         case 24: // RemoveRpc
         {
             const uint32_t serverData = cpu.gpr[4];
@@ -287,8 +301,36 @@ namespace ps2x::iop::detail
             if (copySize != 0u)
             {
                 std::vector<uint8_t> payload(copySize);
-                if (m_host.readGuest(request.send.address, payload.data(), payload.size()))
+                const bool readOk = m_host.readGuest(request.send.address, payload.data(), payload.size());
+                if (readOk)
                     (void)m_memory.writeRam(server.buffer, payload.data(), payload.size());
+                static const bool trace = [] { const char *e = std::getenv("PS2X_IOP_TRACE"); return e && *e && *e != '0'; }();
+                if (trace)
+                {
+                    std::fprintf(stderr, "[IOP:rpc] sid=%08x fn=%u send=%08x size=%u buf=%x read=%d :", request.sid, request.function,
+                                 request.send.address, request.send.size, server.buffer, readOk ? 1 : 0);
+                    for (size_t i = 0; i < std::min<size_t>(payload.size(), 48u); ++i)
+                        std::fprintf(stderr, "%s%02x", i % 4 ? "" : " ", payload[i]);
+                    std::fprintf(stderr, "\n");
+                    for (size_t i = 0; i + 4 <= payload.size(); i += 4)
+                        if (payload[i] == 0 && payload[i + 1] == 0xA2 && payload[i + 2] == 0 && payload[i + 3] == 0 && i + 12 < payload.size())
+                        {
+                            static std::string lastName;
+                            std::string name;
+                            for (size_t j = i + 12; j < payload.size() && payload[j] >= 0x20 && payload[j] < 0x7F; ++j)
+                                name.push_back(static_cast<char>(payload[j]));
+                            if (name != lastName)
+                                std::fprintf(stderr, "[IOP:rpcA2] %s\n", name.c_str());
+                            lastName = name;
+                        }
+                        else if (payload[i] == 0 && payload[i + 1] == 0x9B && payload[i + 2] == 0 && payload[i + 3] == 0)
+                        {
+                            std::fprintf(stderr, "[IOP:rpc9b] at %zu:", i);
+                            for (size_t j = i >= 16 ? i - 16 : 0; j < std::min(payload.size(), i + 32); ++j)
+                                std::fprintf(stderr, "%s%02x", j % 4 ? "" : " ", payload[j]);
+                            std::fprintf(stderr, "\n");
+                        }
+                }
             }
         }
 

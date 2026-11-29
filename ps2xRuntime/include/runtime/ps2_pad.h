@@ -11,6 +11,8 @@ public:
     ~PSPadBackend() = default;
 
     bool readState(int port, int slot, uint8_t *data, size_t size);
+    // The host pad and keyboard right now, even in a deterministic run.
+    bool readLiveState(int port, int slot, uint8_t *data, size_t size);
 };
 
 #endif

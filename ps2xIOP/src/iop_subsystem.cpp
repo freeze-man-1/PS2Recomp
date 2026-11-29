@@ -244,6 +244,16 @@ namespace ps2x::iop
         return m_impl->emulator.zeroMemory(address, size);
     }
 
+    void IopSubsystem::saveMemoryState(std::vector<uint8_t> &out) const
+    {
+        m_impl->emulator.saveMemoryState(out);
+    }
+
+    bool IopSubsystem::loadMemoryState(const std::vector<uint8_t> &in)
+    {
+        return m_impl->emulator.loadMemoryState(in);
+    }
+
     bool IopSubsystem::isMemoryRange(uint32_t address, size_t size) const
     {
         return m_impl->emulator.isMemoryRange(address, size);

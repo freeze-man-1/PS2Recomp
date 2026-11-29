@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "iop_kernel.h"
 
 #include "iop_memory.h"
@@ -451,6 +452,14 @@ namespace ps2x::iop::detail
         }
     }
 
+    bool IopKernel::handlerMustWait(int semaphoreId) const noexcept
+    {
+        if (m_currentThread != nullptr)
+            return false;
+        const auto it = m_semaphores.find(semaphoreId);
+        return it != m_semaphores.end() && it->second.current <= 0;
+    }
+
     void IopKernel::wakeOneSemaphore(int id)
     {
         IopThread *best = nullptr;
@@ -740,5 +749,16 @@ namespace ps2x::iop::detail
             if (pc >= base && pc < base + size)
                 thread.state = IopThreadState::Dead;
         }
+    }
+
+    void IopKernel::dumpThreads() const
+    {
+        for (const auto &[id, t] : m_threads)
+            std::fprintf(stderr, "[IOP:thread] id=%d state=%d entry=%x pc=%x ra=%x prio=%u waitId=%d bits=%x\n", id,
+                         static_cast<int>(t.state), t.entry, t.cpu.pc, t.cpu.gpr[31], t.priority, t.waitId, t.waitBits);
+        for (const auto &[id, sem] : m_semaphores)
+            std::fprintf(stderr, "[IOP:sema] id=%d cur=%d max=%d\n", id, sem.current, sem.maximum);
+        for (const auto &[id, ev] : m_eventFlags)
+            std::fprintf(stderr, "[IOP:event] id=%d bits=%x\n", id, ev.bits);
     }
 }

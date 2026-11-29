@@ -1,3 +1,4 @@
+#include "ps2_host_backend.h"
 #include "ps2_iop_host.h"
 
 #include "ps2_runtime.h"
@@ -8,6 +9,7 @@
 #include "Kernel/Syscalls/Common.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>

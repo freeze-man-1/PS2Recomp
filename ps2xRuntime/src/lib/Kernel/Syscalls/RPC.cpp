@@ -221,7 +221,7 @@ namespace ps2_syscalls
         }
 
         trackSifModuleLoadExternal(modulePath, loaded.moduleId);
-        logSifModuleAction("load-emulated", loaded.moduleId, modulePath, 1u);
+        logSifModuleAction(runtime->isNativeIopModule(modulePath) ? "load-native" : "load-emulated", loaded.moduleId, modulePath, 1u);
         setReturnS32(ctx, loaded.moduleId);
     }
 
@@ -1004,5 +1004,191 @@ namespace ps2_syscalls
     {
         uint32_t queuePtr = getRegU32(ctx, 4);
         setReturnS32(ctx, static_cast<int32_t>(queuePtr));
+    }
+}
+
+#include "ps2_sif_module_hle.h"
+#include <cctype>
+#include <fstream>
+#include <iterator>
+#include <unordered_map>
+#include <vector>
+
+namespace ps2_sif_module_hle
+{
+    namespace
+    {
+        constexpr int32_t kKeUnknownModule = -202;
+        constexpr uint32_t kIopRamSize = 0x00200000u;
+
+        // "cdrom0:\IRX\MCMAN.IRX;1" / "rom0:MCMAN" -> "mcman"
+        std::string moduleStem(const std::string &path)
+        {
+            size_t start = path.find_last_of("\\/:");
+            std::string stem = (start == std::string::npos) ? path : path.substr(start + 1);
+            if (const size_t semi = stem.find(';'); semi != std::string::npos)
+            {
+                stem.resize(semi);
+            }
+            if (const size_t dot = stem.find('.'); dot != std::string::npos)
+            {
+                stem.resize(dot);
+            }
+            for (char &c : stem)
+            {
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            }
+            return stem;
+        }
+
+        std::string lowerAscii(std::string s)
+        {
+            for (char &c : s)
+            {
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            }
+            return s;
+        }
+
+        // Internal IOP module name from the IRX .iopmod section (SHT 0x70000080, name at +0x1A),
+        // e.g. ZENXFA.IRX -> "XpecSoundDriver". Cached per guest path; "" if unavailable.
+        std::string irxModuleName(const std::string &guestPath)
+        {
+            static std::mutex s_cacheMutex;
+            static std::unordered_map<std::string, std::string> s_cache;
+            {
+                std::lock_guard<std::mutex> lock(s_cacheMutex);
+                if (auto it = s_cache.find(guestPath); it != s_cache.end())
+                {
+                    return it->second;
+                }
+            }
+
+            std::string name;
+            std::string hostPath = translatePs2Path(guestPath.c_str());
+            if (const size_t semi = hostPath.rfind(';'); semi != std::string::npos)
+            {
+                hostPath.resize(semi);
+            }
+            std::ifstream in(hostPath, std::ios::binary);
+            std::vector<uint8_t> d((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            auto rd32 = [&](size_t o) -> uint32_t
+            { return (o + 4 <= d.size()) ? (d[o] | (d[o + 1] << 8) | (d[o + 2] << 16) | (uint32_t(d[o + 3]) << 24)) : 0u; };
+            auto rd16 = [&](size_t o) -> uint32_t
+            { return (o + 2 <= d.size()) ? (d[o] | (d[o + 1] << 8)) : 0u; };
+            if (d.size() > 0x34 && d[0] == 0x7F && d[1] == 'E' && d[2] == 'L' && d[3] == 'F')
+            {
+                const uint32_t shoff = rd32(0x20), shentsize = rd16(0x2E), shnum = rd16(0x30);
+                for (uint32_t i = 0; i < shnum; ++i)
+                {
+                    const size_t sh = static_cast<size_t>(shoff) + static_cast<size_t>(i) * shentsize;
+                    if (rd32(sh + 4) == 0x70000080u)
+                    {
+                        for (size_t o = rd32(sh + 16) + 0x1Au; o < d.size() && d[o] != 0; ++o)
+                        {
+                            name.push_back(static_cast<char>(d[o]));
+                        }
+                        break;
+                    }
+                }
+            }
+
+            std::lock_guard<std::mutex> lock(s_cacheMutex);
+            s_cache[guestPath] = name;
+            return name;
+        }
+    }
+
+    void sceSifSearchModuleByName(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)runtime;
+        const std::string name = lowerAscii(readGuestCStringBounded(rdram, getRegU32(ctx, 4), 64u));
+
+        std::vector<std::pair<int32_t, std::string>> loaded;
+        {
+            std::lock_guard<std::mutex> lock(g_sif_module_mutex);
+            for (const auto &[id, record] : g_sif_modules_by_id)
+            {
+                if (record.loaded)
+                {
+                    loaded.emplace_back(id, record.path);
+                }
+            }
+        }
+
+        int32_t found = kKeUnknownModule;
+        if (!name.empty())
+        {
+            // Prefer the IRX's registered module name; fall back to the file stem.
+            for (const auto &[id, path] : loaded)
+            {
+                if (lowerAscii(irxModuleName(path)) == name)
+                {
+                    found = id;
+                    break;
+                }
+            }
+            if (found == kKeUnknownModule)
+            {
+                for (const auto &[id, path] : loaded)
+                {
+                    if (moduleStem(path) == name)
+                    {
+                        found = id;
+                        break;
+                    }
+                }
+            }
+        }
+        std::cerr << "[sif-hle] sceSifSearchModuleByName(\"" << name << "\") -> " << found << std::endl;
+        setReturnS32(ctx, found);
+    }
+
+    void sceSifSearchModuleByAddress(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)rdram;
+        (void)runtime;
+        setReturnS32(ctx, kKeUnknownModule);
+    }
+
+    void sceSifUnloadModule(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)rdram;
+        (void)runtime;
+        const int32_t moduleId = static_cast<int32_t>(getRegU32(ctx, 4));
+        int32_t ret = kKeUnknownModule;
+        {
+            std::lock_guard<std::mutex> lock(g_sif_module_mutex);
+            auto it = g_sif_modules_by_id.find(moduleId);
+            if (it != g_sif_modules_by_id.end())
+            {
+                it->second.refCount = 0;
+                it->second.loaded = false;
+                ret = moduleId;
+            }
+        }
+        std::cerr << "[sif-hle] sceSifUnloadModule(" << moduleId << ") -> " << ret << std::endl;
+        setReturnS32(ctx, ret);
+    }
+
+    void sceSifQueryMemSize(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)rdram;
+        (void)runtime;
+        setReturnU32(ctx, kIopRamSize);
+    }
+
+    void sceSifQueryMaxFreeMemSize(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)rdram;
+        (void)runtime;
+        setReturnU32(ctx, 0x00180000u);
+    }
+
+    void sceSifQueryTotalFreeMemSize(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)rdram;
+        (void)runtime;
+        setReturnU32(ctx, 0x00180000u);
     }
 }

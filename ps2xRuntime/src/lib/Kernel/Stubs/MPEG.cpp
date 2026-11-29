@@ -2189,6 +2189,17 @@ namespace ps2_stubs
                     ringBaseAddr,
                     ringSize,
                     callbackEvents);
+                // Like the real library, consume whole packets only: hand an unfinished tail back to the caller so
+                // it stays in the guest ring until the packet completes. Stream callbacks receive guest pointers
+                // (the audio callback copies its PCM from them), and a tail reported as consumed gets overwritten by
+                // the next disc read before its packet is delivered.
+                const size_t held = playback.pssBuffer.size();
+                if (!playback.streamEnded && held != 0u && held <= consumed)
+                {
+                    consumed -= held;
+                    playback.pssBuffer.clear();
+                    playback.pssGuestAddrs.clear();
+                }
                 recordCdStreamBytesDemuxedUnlocked(consumed, completedMpegIds, eofChanged);
             }
             decodedCount = playback.decodedFrames.size();

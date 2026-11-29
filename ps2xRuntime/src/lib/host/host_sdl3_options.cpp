@@ -1,0 +1,568 @@
+// In-game options overlay for the SDL3 host (runtime/ps2_options_ui.h).
+//
+// Every change applies at once where the host can (window mode, vsync, scaling, volume, bindings) and is written to
+// the settings file when the overlay closes. Renderer, internal resolution and language are read at start-up, so the
+// overlay says when a restart is needed.
+#include "runtime/ps2_options_ui.h"
+#include "runtime/ps2_settings.h"
+#include "ps2_host_backend.h"
+#include "host_sdl3_internal.h"
+
+#include "imgui.h"
+
+#include <SDL3/SDL.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+namespace ps2x::options
+{
+    namespace
+    {
+        using host::Key;
+        using host::PadButton;
+        using settings::Settings;
+
+        struct KeySlot
+        {
+            const char *id;    // settings key "keys.<id>"
+            const char *label; // shown
+            Key key;
+        };
+        // The keyboard slots the pad reads (ps2_pad.cpp). Space / Escape / keypad 0 and 1 stay as fixed extras.
+        constexpr KeySlot kKeySlots[] = {
+            {"cross", "Cross", Key::X},          {"circle", "Circle", Key::C},
+            {"square", "Square", Key::Z},        {"triangle", "Triangle", Key::V},
+            {"l1", "L1", Key::Q},                {"r1", "R1", Key::E},
+            {"l2", "L2", Key::LeftShift},        {"r2", "R2", Key::RightShift},
+            {"start", "Start", Key::Enter},      {"select", "Select", Key::Tab},
+            {"up", "D-pad up", Key::Up},         {"down", "D-pad down", Key::Down},
+            {"left", "D-pad left", Key::Left},   {"right", "D-pad right", Key::Right},
+            {"lstick_up", "Left stick up", Key::W},     {"lstick_down", "Left stick down", Key::S},
+            {"lstick_left", "Left stick left", Key::A}, {"lstick_right", "Left stick right", Key::D},
+            {"rstick_up", "Right stick up", Key::I},     {"rstick_down", "Right stick down", Key::K},
+            {"rstick_left", "Right stick left", Key::J}, {"rstick_right", "Right stick right", Key::L},
+        };
+
+        struct PadSlot
+        {
+            const char *id;
+            const char *label;
+            PadButton button;
+        };
+        constexpr PadSlot kPadSlots[] = {
+            {"cross", "Cross", PadButton::South},     {"circle", "Circle", PadButton::East},
+            {"square", "Square", PadButton::West},    {"triangle", "Triangle", PadButton::North},
+            {"l1", "L1", PadButton::L1},              {"r1", "R1", PadButton::R1},
+            {"l2", "L2", PadButton::L2},              {"r2", "R2", PadButton::R2},
+            {"l3", "L3", PadButton::L3},              {"r3", "R3", PadButton::R3},
+            {"start", "Start", PadButton::Start},     {"select", "Select", PadButton::Select},
+            {"up", "D-pad up", PadButton::DpadUp},    {"down", "D-pad down", PadButton::DpadDown},
+            {"left", "D-pad left", PadButton::DpadLeft}, {"right", "D-pad right", PadButton::DpadRight},
+        };
+
+        constexpr const char *kModeIds[] = {"windowed", "borderless", "fullscreen"};
+        constexpr const char *kModeLabels[] = {"Windowed", "Borderless fullscreen", "Exclusive fullscreen"};
+        constexpr const char *kScalingIds[] = {"4:3", "source", "integer", "stretch"};
+        constexpr const char *kScalingLabels[] = {"4:3 (as on a TV)", "Source pixels (640x448)", "4:3, whole multiples only", "Stretch to window"};
+        constexpr const char *kRendererIds[] = {"gpu", "cpu"};
+        constexpr const char *kRendererLabels[] = {"GPU (OpenGL ES 3)", "CPU (software, slow)"};
+
+        bool g_visible = false;
+        bool g_dirty = false;
+        bool g_wasVisible = false;
+        int g_capturing = -1; // index into kKeySlots, or 100 + index into kPadSlots
+        int g_captureEndFrame = -1; // the frame a capture ended in (its Escape must not also close the overlay)
+        // Values the running game started with, to tell when a restart is needed.
+        std::string g_startRenderer, g_startLanguage;
+        int g_startScale = 1;
+
+        template <size_t N>
+        int indexOf(const char *const (&ids)[N], const std::string &v, int fallback)
+        {
+            for (size_t i = 0; i < N; ++i)
+                if (v == ids[i])
+                    return static_cast<int>(i);
+            return fallback;
+        }
+
+        std::string padCodeName(int code)
+        {
+            if (code == host::sdl3::kPadCodeLeftTrigger)
+                return "lefttrigger";
+            if (code == host::sdl3::kPadCodeRightTrigger)
+                return "righttrigger";
+            const char *n = code >= 0 ? SDL_GetGamepadStringForButton(static_cast<SDL_GamepadButton>(code)) : nullptr;
+            return n ? n : "";
+        }
+
+        int padCodeFromName(const std::string &name)
+        {
+            if (name == "lefttrigger")
+                return host::sdl3::kPadCodeLeftTrigger;
+            if (name == "righttrigger")
+                return host::sdl3::kPadCodeRightTrigger;
+            const SDL_GamepadButton b = SDL_GetGamepadButtonFromString(name.c_str());
+            return b == SDL_GAMEPAD_BUTTON_INVALID ? -1 : static_cast<int>(b);
+        }
+
+        std::string padCodeLabel(int code)
+        {
+            switch (code)
+            {
+            case host::sdl3::kPadCodeLeftTrigger: return "Left trigger";
+            case host::sdl3::kPadCodeRightTrigger: return "Right trigger";
+            case SDL_GAMEPAD_BUTTON_SOUTH: return "South (A / Cross)";
+            case SDL_GAMEPAD_BUTTON_EAST: return "East (B / Circle)";
+            case SDL_GAMEPAD_BUTTON_WEST: return "West (X / Square)";
+            case SDL_GAMEPAD_BUTTON_NORTH: return "North (Y / Triangle)";
+            case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: return "Left shoulder";
+            case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: return "Right shoulder";
+            case SDL_GAMEPAD_BUTTON_LEFT_STICK: return "Left stick press";
+            case SDL_GAMEPAD_BUTTON_RIGHT_STICK: return "Right stick press";
+            case SDL_GAMEPAD_BUTTON_BACK: return "Back / Select";
+            case SDL_GAMEPAD_BUTTON_START: return "Start";
+            case SDL_GAMEPAD_BUTTON_DPAD_UP: return "D-pad up";
+            case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return "D-pad down";
+            case SDL_GAMEPAD_BUTTON_DPAD_LEFT: return "D-pad left";
+            case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return "D-pad right";
+            default: break;
+            }
+            const std::string n = padCodeName(code);
+            return n.empty() ? "(none)" : n;
+        }
+
+        host::DisplaySettings displayFrom(const Settings &s)
+        {
+            host::DisplaySettings d;
+            d.mode = static_cast<host::WindowMode>(indexOf(kModeIds, s.get("display.mode"), 0));
+            d.windowWidth = std::max(320, s.getInt("display.window_width", 1280));
+            d.windowHeight = std::max(240, s.getInt("display.window_height", 960));
+            d.fullscreenWidth = s.getInt("display.fullscreen_width", 0);
+            d.fullscreenHeight = s.getInt("display.fullscreen_height", 0);
+            d.fullscreenRefresh = s.getInt("display.fullscreen_refresh", 0);
+            d.vsync = s.getBool("display.vsync", true);
+            d.scaling = static_cast<host::Scaling>(indexOf(kScalingIds, s.get("display.scaling"), 0));
+            d.smooth = s.getBool("display.smooth", true);
+            return d;
+        }
+
+        void applyAudio(const Settings &s)
+        {
+            const float v = std::clamp(s.getInt("audio.volume", 100), 0, 100) / 100.0f;
+            host::setMasterVolume(s.getBool("audio.mute", false) ? 0.0f : v);
+        }
+
+        void applyInput(const Settings &s)
+        {
+            for (const KeySlot &k : kKeySlots)
+            {
+                const std::string name = s.get(std::string("keys.") + k.id);
+                const SDL_Scancode sc = name.empty() ? SDL_SCANCODE_UNKNOWN : SDL_GetScancodeFromName(name.c_str());
+                host::setKeyBinding(k.key, sc == SDL_SCANCODE_UNKNOWN ? -1 : static_cast<int>(sc));
+            }
+            for (const PadSlot &p : kPadSlots)
+                host::setPadBinding(p.button, padCodeFromName(s.get(std::string("pad.") + p.id)));
+            host::setStickDeadzone(std::clamp(s.getInt("input.deadzone", 15), 0, 90) / 100.0f);
+        }
+
+        void applyAll(const Settings &s)
+        {
+            host::applyDisplay(displayFrom(s));
+            applyAudio(s);
+            applyInput(s);
+        }
+
+        std::string currentLanguage()
+        {
+            const char *env = std::getenv("PS2X_LANG");
+            return env && *env ? env : "ja";
+        }
+
+        // Where the game looks for translations: PS2X_LANG_DIR, else "lang" next to the disc folder (sfc_fs_bind.cpp).
+        std::filesystem::path languageDir()
+        {
+            if (const char *d = std::getenv("PS2X_LANG_DIR"); d && *d)
+                return d;
+            const std::string disc = settings::global().get("game.disc_dir");
+            return disc.empty() ? std::filesystem::path() : settings::pathFromUtf8(disc).parent_path() / "lang";
+        }
+
+        bool combo(const char *label, int &index, const char *const *items, int count)
+        {
+            return ImGui::Combo(label, &index, items, count);
+        }
+
+        void drawDisplay(Settings &s)
+        {
+            int mode = indexOf(kModeIds, s.get("display.mode"), 0);
+            if (combo("Window mode", mode, kModeLabels, 3))
+            {
+                s.set("display.mode", kModeIds[mode]);
+                g_dirty = true;
+            }
+
+            if (mode == 0)
+            {
+                static const int kSizes[][2] = {{640, 480}, {960, 720}, {1280, 960}, {1440, 1080}, {1600, 1200}, {1280, 720}, {1920, 1080}, {2560, 1440}};
+                const int w = s.getInt("display.window_width", 1280), h = s.getInt("display.window_height", 960);
+                char current[32];
+                std::snprintf(current, sizeof(current), "%d x %d", w, h);
+                if (ImGui::BeginCombo("Window size", current))
+                {
+                    for (const auto &sz : kSizes)
+                    {
+                        char label[32];
+                        std::snprintf(label, sizeof(label), "%d x %d", sz[0], sz[1]);
+                        if (ImGui::Selectable(label, sz[0] == w && sz[1] == h))
+                        {
+                            s.setInt("display.window_width", sz[0]);
+                            s.setInt("display.window_height", sz[1]);
+                            g_dirty = true;
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+            }
+            else if (mode == 2)
+            {
+                SDL_Window *win = host::sdl3::window();
+                const SDL_DisplayID display = win ? SDL_GetDisplayForWindow(win) : 0;
+                int count = 0;
+                SDL_DisplayMode **modes = display ? SDL_GetFullscreenDisplayModes(display, &count) : nullptr;
+                const int w = s.getInt("display.fullscreen_width", 0), h = s.getInt("display.fullscreen_height", 0);
+                const int hz = s.getInt("display.fullscreen_refresh", 0);
+                char current[48];
+                if (w > 0 && h > 0)
+                    std::snprintf(current, sizeof(current), "%d x %d @ %d Hz", w, h, hz);
+                else
+                    std::snprintf(current, sizeof(current), "Desktop resolution");
+                if (ImGui::BeginCombo("Resolution", current))
+                {
+                    if (ImGui::Selectable("Desktop resolution", w <= 0))
+                    {
+                        s.setInt("display.fullscreen_width", 0);
+                        s.setInt("display.fullscreen_height", 0);
+                        s.setInt("display.fullscreen_refresh", 0);
+                        g_dirty = true;
+                    }
+                    for (int i = 0; i < count; ++i)
+                    {
+                        const SDL_DisplayMode *m = modes[i];
+                        const int r = static_cast<int>(m->refresh_rate + 0.5f);
+                        char label[48];
+                        std::snprintf(label, sizeof(label), "%d x %d @ %d Hz##%d", m->w, m->h, r, i);
+                        if (ImGui::Selectable(label, m->w == w && m->h == h && r == hz))
+                        {
+                            s.setInt("display.fullscreen_width", m->w);
+                            s.setInt("display.fullscreen_height", m->h);
+                            s.setInt("display.fullscreen_refresh", r);
+                            g_dirty = true;
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                SDL_free(modes);
+            }
+
+            int scaling = indexOf(kScalingIds, s.get("display.scaling"), 0);
+            if (combo("Picture shape", scaling, kScalingLabels, 4))
+            {
+                s.set("display.scaling", kScalingIds[scaling]);
+                g_dirty = true;
+            }
+            bool smooth = s.getBool("display.smooth", true);
+            if (ImGui::Checkbox("Smooth scaling (bilinear)", &smooth))
+            {
+                s.setBool("display.smooth", smooth);
+                g_dirty = true;
+            }
+            bool vsync = s.getBool("display.vsync", true);
+            if (ImGui::Checkbox("Vertical sync", &vsync))
+            {
+                s.setBool("display.vsync", vsync);
+                g_dirty = true;
+            }
+
+            ImGui::SeparatorText("Rendering (applies after a restart)");
+            int renderer = indexOf(kRendererIds, s.get("display.renderer", "gpu"), 0);
+            if (combo("Renderer", renderer, kRendererLabels, 2))
+            {
+                s.set("display.renderer", kRendererIds[renderer]);
+                g_dirty = true;
+            }
+            int scale = std::clamp(s.getInt("display.render_scale", 1), 1, 4);
+            if (renderer == 0 && ImGui::SliderInt("Internal resolution", &scale, 1, 4, "%dx native"))
+            {
+                s.setInt("display.render_scale", scale);
+                g_dirty = true;
+            }
+        }
+
+        void drawAudio(Settings &s)
+        {
+            int volume = std::clamp(s.getInt("audio.volume", 100), 0, 100);
+            if (ImGui::SliderInt("Volume", &volume, 0, 100, "%d%%"))
+            {
+                s.setInt("audio.volume", volume);
+                g_dirty = true;
+            }
+            bool mute = s.getBool("audio.mute", false);
+            if (ImGui::Checkbox("Mute", &mute))
+            {
+                s.setBool("audio.mute", mute);
+                g_dirty = true;
+            }
+        }
+
+        void bindingRow(const char *label, const std::string &shown, int captureId, const std::string &settingKey, Settings &s)
+        {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(label);
+            ImGui::TableNextColumn();
+            ImGui::PushID(captureId);
+            const bool waiting = g_capturing == captureId;
+            const std::string text = waiting ? std::string("Press a key or button...") : shown;
+            if (ImGui::Button(text.c_str(), ImVec2(-FLT_MIN, 0.0f)))
+            {
+                g_capturing = captureId;
+                host::sdl3::armCapture();
+            }
+            ImGui::TableNextColumn();
+            if (ImGui::SmallButton("Default"))
+            {
+                s.erase(settingKey);
+                g_dirty = true;
+                applyInput(s);
+            }
+            ImGui::PopID();
+        }
+
+        void drawControls(Settings &s)
+        {
+            host::sdl3::Capture c;
+            if (g_capturing >= 0 && host::sdl3::takeCapture(c))
+            {
+                if (g_capturing < 100 && c.kind == host::sdl3::Capture::Kind::Key && c.code != SDL_SCANCODE_ESCAPE &&
+                    c.code != SDL_SCANCODE_F10)
+                {
+                    s.set(std::string("keys.") + kKeySlots[g_capturing].id, SDL_GetScancodeName(static_cast<SDL_Scancode>(c.code)));
+                    g_dirty = true;
+                }
+                else if (g_capturing >= 100 && c.kind == host::sdl3::Capture::Kind::Pad && c.code != SDL_GAMEPAD_BUTTON_GUIDE)
+                {
+                    s.set(std::string("pad.") + kPadSlots[g_capturing - 100].id, padCodeName(c.code));
+                    g_dirty = true;
+                }
+                // Anything else (Escape, the other device) cancels.
+                g_capturing = -1;
+                g_captureEndFrame = ImGui::GetFrameCount();
+                applyInput(s);
+            }
+
+            int deadzone = std::clamp(s.getInt("input.deadzone", 15), 0, 90);
+            if (ImGui::SliderInt("Stick dead zone", &deadzone, 0, 90, "%d%%"))
+            {
+                s.setInt("input.deadzone", deadzone);
+                g_dirty = true;
+                applyInput(s);
+            }
+            ImGui::TextDisabled("Click a binding, then press the new key or button. Escape cancels.");
+
+            if (ImGui::BeginTabBar("controls"))
+            {
+                if (ImGui::BeginTabItem("Keyboard"))
+                {
+                    if (ImGui::BeginTable("keys", 3, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg))
+                    {
+                        for (size_t i = 0; i < std::size(kKeySlots); ++i)
+                        {
+                            const KeySlot &k = kKeySlots[i];
+                            const char *name = SDL_GetScancodeName(static_cast<SDL_Scancode>(host::keyBinding(k.key)));
+                            bindingRow(k.label, name && *name ? name : "(none)", static_cast<int>(i),
+                                       std::string("keys.") + k.id, s);
+                        }
+                        ImGui::EndTable();
+                    }
+                    ImGui::TextDisabled("Also fixed: Space = Cross, Escape = Circle, keypad 0 = Square, keypad 1 = Triangle.");
+                    ImGui::EndTabItem();
+                }
+                if (ImGui::BeginTabItem("Controller"))
+                {
+                    if (!host::gamepadAvailable(0))
+                        ImGui::TextDisabled("No controller connected.");
+                    if (ImGui::BeginTable("pad", 3, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg))
+                    {
+                        for (size_t i = 0; i < std::size(kPadSlots); ++i)
+                        {
+                            const PadSlot &p = kPadSlots[i];
+                            bindingRow(p.label, padCodeLabel(host::padBinding(p.button)), 100 + static_cast<int>(i),
+                                       std::string("pad.") + p.id, s);
+                        }
+                        ImGui::EndTable();
+                    }
+                    ImGui::EndTabItem();
+                }
+                ImGui::EndTabBar();
+            }
+            if (ImGui::Button("Restore default controls"))
+            {
+                s.eraseSection("keys");
+                s.eraseSection("pad");
+                s.erase("input.deadzone");
+                g_dirty = true;
+                applyInput(s);
+            }
+        }
+
+        void drawGame(Settings &s)
+        {
+            const auto langs = settings::availableLanguages(languageDir());
+            const std::string chosen = s.get("game.language", currentLanguage());
+            std::string currentName = chosen;
+            for (const auto &l : langs)
+                if (l.code == chosen)
+                    currentName = l.name;
+            if (ImGui::BeginCombo("Language", currentName.c_str()))
+            {
+                for (const auto &l : langs)
+                {
+                    const std::string label = l.name + " (" + l.code + ")";
+                    if (ImGui::Selectable(label.c_str(), l.code == chosen))
+                    {
+                        s.set("game.language", l.code);
+                        g_dirty = true;
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::TextDisabled("The game reads its text at start-up: a new language shows after a restart.");
+            if (langs.size() == 1)
+                ImGui::TextDisabled("No translations are installed; see lang/README.md to add one.");
+
+            ImGui::SeparatorText("Files");
+            ImGui::TextWrapped("Settings: %s", settings::settingsPath().string().c_str());
+            const std::string disc = s.get("game.disc_dir");
+            ImGui::TextWrapped("Game files: %s", disc.empty() ? "(given on the command line)" : disc.c_str());
+            ImGui::TextDisabled("F5 saves a state, F7 loads it, F6 picks the slot.");
+        }
+
+        void save()
+        {
+            if (!g_dirty)
+                return;
+            if (settings::saveGlobal())
+                std::fprintf(stderr, "[options] saved %s\n", settings::settingsPath().string().c_str());
+            else
+                std::fprintf(stderr, "[options] could not write %s\n", settings::settingsPath().string().c_str());
+            g_dirty = false;
+        }
+    }
+
+    void applySaved()
+    {
+        const Settings &s = settings::global();
+        g_startRenderer = std::getenv("PS2X_GS") ? std::getenv("PS2X_GS") : "cpu";
+        g_startScale = std::getenv("PS2X_GS_SCALE") ? std::clamp(std::atoi(std::getenv("PS2X_GS_SCALE")), 1, 4) : 1;
+        g_startLanguage = currentLanguage();
+        applyAll(s);
+    }
+
+    namespace
+    {
+        void syncVisibility()
+        {
+        if (g_visible != g_wasVisible)
+        {
+            g_wasVisible = g_visible;
+            host::setGameInputBlocked(g_visible);
+            ImGuiIO &io = ImGui::GetIO();
+            if (g_visible)
+                io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+            else
+            {
+                io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
+                g_capturing = -1;
+                host::sdl3::cancelCapture();
+                save();
+            }
+        }
+        }
+    }
+
+    bool update()
+    {
+        if (host::optionsHotkeyPressed())
+            g_visible = !g_visible;
+        syncVisibility();
+        return g_visible;
+    }
+
+    void draw()
+    {
+        if (!g_visible)
+            return;
+        Settings &s = settings::global();
+        const ImGuiViewport *vp = ImGui::GetMainViewport();
+        const float scale = std::clamp(vp->Size.y / 720.0f, 1.0f, 3.0f);
+        ImGui::PushFont(nullptr, 18.0f * scale);
+        ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowSize(ImVec2(std::min(vp->Size.x * 0.9f, 620.0f * scale), std::min(vp->Size.y * 0.9f, 560.0f * scale)), ImGuiCond_Always);
+        bool open = true;
+        if (ImGui::Begin("Options", &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove))
+        {
+            const auto before = s.values();
+            if (ImGui::BeginTabBar("options-tabs"))
+            {
+                if (ImGui::BeginTabItem("Display"))
+                {
+                    drawDisplay(s);
+                    ImGui::EndTabItem();
+                }
+                if (ImGui::BeginTabItem("Audio"))
+                {
+                    drawAudio(s);
+                    ImGui::EndTabItem();
+                }
+                if (ImGui::BeginTabItem("Controls"))
+                {
+                    drawControls(s);
+                    ImGui::EndTabItem();
+                }
+                if (ImGui::BeginTabItem("Game"))
+                {
+                    drawGame(s);
+                    ImGui::EndTabItem();
+                }
+                ImGui::EndTabBar();
+            }
+            if (s.values() != before)
+            {
+                host::applyDisplay(displayFrom(s));
+                applyAudio(s);
+            }
+
+            const bool restart = s.get("display.renderer", "gpu") != g_startRenderer ||
+                                 (g_startRenderer == "gpu" && std::clamp(s.getInt("display.render_scale", 1), 1, 4) != g_startScale) ||
+                                 s.get("game.language", g_startLanguage) != g_startLanguage;
+            ImGui::Separator();
+            if (restart)
+                ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Restart the game to apply the renderer, resolution or language.");
+            if (ImGui::Button("Close (F10)"))
+                open = false;
+            if (g_capturing < 0 && g_captureEndFrame != ImGui::GetFrameCount() && ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+                open = false;
+        }
+        ImGui::End();
+        ImGui::PopFont();
+        if (!open)
+        {
+            g_visible = false;
+            syncVisibility();
+        }
+    }
+}

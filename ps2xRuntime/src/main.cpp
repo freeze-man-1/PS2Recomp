@@ -1,7 +1,10 @@
 #include "ps2_runtime.h"
 #include "games_database.h"
+#include "ps2_host_backend.h"
+#include "runtime/ps2_settings.h"
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
 #include "ps2_debug_panel.h"
+#include "runtime/ps2_options_ui.h"
 #endif
 
 #ifdef _DEBUG
@@ -147,6 +150,18 @@ namespace
             std::cout << "Using argv boot path" << std::endl;
             return std::filesystem::path(argv[1]);
         }
+#if !defined(PLATFORM_VITA) && !defined(__ANDROID__)
+        // The game files the launcher set up (settings.ini: game.disc_dir, game.elf).
+        {
+            const auto &s = ps2x::settings::global();
+            const std::string disc = s.get("game.disc_dir");
+            if (!disc.empty())
+            {
+                std::cout << "Using the game files from " << ps2x::settings::settingsPath().string() << std::endl;
+                return ps2x::settings::pathFromUtf8(disc) / s.get("game.elf", "SLPM_659.67");
+            }
+        }
+#endif
 #if defined(PS2X_DEFAULT_BOOT_ELF)
         std::cout << "Using default boot file" << std::endl;
         const std::filesystem::path configuredPath = std::filesystem::path(PS2X_DEFAULT_BOOT_ELF);
@@ -159,7 +174,8 @@ namespace
         }
         return (std::filesystem::current_path() / configuredPath).lexically_normal();
 #else
-        throw std::runtime_error("Unable to determine executable path. Pass the guest ELF as argv[1] or define PS2X_DEFAULT_BOOT_ELF.");
+        throw std::runtime_error("No game files set up: run the launcher (sfc-launcher) to choose your disc, or pass the "
+                                 "game's ELF (the SLPM_659.67 file in the disc folder) as the first argument.");
 #endif
     }
 }
@@ -173,7 +189,13 @@ int main(int argc, char *argv[])
 
     try
     {
+#if !defined(PLATFORM_VITA) && !defined(__ANDROID__)
+        // Settings first: they set the PS2X_* variables the runtime reads while it starts (unless already set).
+        ps2x::settings::applyToEnvironment(ps2x::settings::global());
+#endif
         std::filesystem::path pathObj = getExecutablePath(argc, argv);
+        if (std::error_code ec; !std::filesystem::is_regular_file(pathObj, ec))
+            throw std::runtime_error("Game file not found: " + pathObj.string() + " (run the launcher to set up the game files)");
 
         std::string filePathStr = pathObj.string();
         std::string elfName = pathObj.filename().string();
@@ -197,6 +219,8 @@ int main(int argc, char *argv[])
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
         // This hook is to prevent leak rlimgui deps to recompiler etc
         PS2DebugPanel debugPanel;
+        // Hidden until F1 (PS2X_DEBUG_PANEL=1 shows it from the start); F10 opens the player options.
+        debugPanel.setVisible(std::getenv("PS2X_DEBUG_PANEL") && std::getenv("PS2X_DEBUG_PANEL")[0] == '1');
         runtime.setDebugUiCallbacks(
             [](PS2Runtime &rt, void *userData)
             {
@@ -205,7 +229,17 @@ int main(int argc, char *argv[])
             },
             [](PS2Runtime &rt, void *userData)
             {
-                static_cast<PS2DebugPanel *>(userData)->draw(rt);
+                auto *panel = static_cast<PS2DebugPanel *>(userData);
+                const bool showPanel = panel->update();
+                const bool showOptions = ps2x::options::update();
+                if (!showPanel && !showOptions)
+                    return;
+                ps2x::host::debugUiBegin();
+                if (showPanel)
+                    panel->drawWindow(rt);
+                if (showOptions)
+                    ps2x::options::draw();
+                ps2x::host::debugUiEnd();
             },
             [](PS2Runtime &rt, void *userData)
             {
@@ -219,6 +253,9 @@ int main(int argc, char *argv[])
             std::cerr << "Failed to initialize PS2 runtime" << std::endl;
             return 1;
         }
+#if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
+        ps2x::options::applySaved();
+#endif
 
         if (!runtime.loadELF(filePathStr))
         {
@@ -238,6 +275,7 @@ int main(int argc, char *argv[])
     catch (const std::exception &e)
     {
         std::cerr << "[main] fatal exception: " << e.what() << std::endl;
+        ps2x::host::showErrorDialog("Spectral Force Chronicle", e.what());
     }
     catch (...)
     {

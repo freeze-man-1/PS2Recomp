@@ -52,6 +52,8 @@ namespace ps2x::iop::detail
 
         [[nodiscard]] bool dispatchThreadImport(uint16_t ordinal, IopCpuState &cpu, uint64_t currentCycle);
         [[nodiscard]] bool dispatchSemaphoreImport(uint16_t ordinal, IopCpuState &cpu);
+        // True when a caller without a thread (an RPC server function) waits on an empty semaphore.
+        [[nodiscard]] bool handlerMustWait(int semaphoreId) const noexcept;
         [[nodiscard]] bool dispatchEventImport(uint16_t ordinal, IopCpuState &cpu);
 
         [[nodiscard]] int createInternalEventFlag(uint32_t attr, uint32_t option, uint32_t bits);
@@ -67,6 +69,7 @@ namespace ps2x::iop::detail
         void terminateThreadsInRange(uint32_t base, uint32_t size);
 
         [[nodiscard]] size_t threadCount() const noexcept { return m_threads.size(); }
+        void dumpThreads() const; // debug: one stderr line per thread and semaphore
 
     private:
         struct Semaphore

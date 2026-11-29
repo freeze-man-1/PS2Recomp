@@ -1,11 +1,13 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/gs_stream.h"
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
 #include <atomic>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <sstream>
@@ -108,6 +110,9 @@ namespace
 GS::GS()
     : m_backend(std::make_unique<GSCpuBackend>())
 {
+    if (const char *v = std::getenv("PS2X_GS_RUNS"))
+        m_runsEnabled = v[0] != '0';
+    m_run.reserve(kMaxRunTriangles * 3u);
     reset();
 }
 
@@ -127,6 +132,7 @@ void GS::reset()
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     std::memset(m_ctx, 0, sizeof(m_ctx));
     m_prim = {};
+    m_run.clear();
     m_primRegister = {};
     m_prmodeRegister = {};
     m_curR = 0x80;
@@ -538,6 +544,7 @@ void GS::latchHostPresentationFrame()
             return;
         }
         request = buildPresentationRequestUnlocked();
+        m_backend->LatchPoint(request);
     }
 
     PresentationFrame frame{};
@@ -638,9 +645,22 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
     return true;
 }
 
+namespace
+{
+    template <typename F>
+    struct AtExit
+    {
+        F f;
+        ~AtExit() { f(); }
+    };
+    template <typename F>
+    AtExit(F) -> AtExit<F>;
+}
+
 void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    AtExit flush{[this] { flushTriangleRun(); }};
     if (!data || sizeBytes < 16 || !m_backend)
         return;
 
@@ -740,6 +760,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    AtExit flush{[this] { flushTriangleRun(); }};
     if (!data || sizeBytes < 16u || !m_backend)
         return false;
 
@@ -930,7 +951,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
         GSVertex &vtx = m_vtxQueue[m_vtxCount % kMaxVerts];
         vtx.x = static_cast<float>(x) / 16.0f;
         vtx.y = static_cast<float>(y) / 16.0f;
-        vtx.z = static_cast<float>(z);
+        vtx.z = gsKeepZFraction() ? static_cast<double>(hi & 0x0FFFFFFFu) / 16.0 : static_cast<double>(z);
         vtx.r = m_curR;
         vtx.g = m_curG;
         vtx.b = m_curB;
@@ -1064,10 +1085,29 @@ void GS::writeRegister(uint8_t regAddr, uint64_t value)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     writeRegisterUnlocked(regAddr, value);
+    flushTriangleRun();
 }
 
 void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
 {
+    if (!m_run.empty())
+    {
+        switch (regAddr)
+        {
+        case GS_REG_RGBAQ:
+        case GS_REG_ST:
+        case GS_REG_UV:
+        case GS_REG_XYZF2:
+        case GS_REG_XYZ2:
+        case GS_REG_XYZF3:
+        case GS_REG_XYZ3:
+        case GS_REG_FOG:
+            break; // vertex attributes: the draw state stays the same
+        default:
+            flushTriangleRun();
+            break;
+        }
+    }
     const bool interestingReg =
         regAddr == GS_REG_PRIM ||
         regAddr == GS_REG_RGBAQ ||
@@ -1573,8 +1613,23 @@ void GS::vertexKick(bool drawing)
     if (m_vtxCount < needed)
         return;
 
-    if (drawing && m_backend)
+    if (drawing && m_backend && needed == 3 && m_runsEnabled && m_debugHistoryPaused &&
+        (m_prim.type == GS_PRIM_TRIANGLE || m_prim.type == GS_PRIM_TRISTRIP || m_prim.type == GS_PRIM_TRIFAN))
     {
+        if (m_run.empty())
+        {
+            m_runState = buildDrawState();
+            // What updatePreferredDisplaySourceForDraw() does for a triangle; the frame cannot change within a run.
+            if (m_hasPreferredDisplaySource && m_runState.context.frame.fbp == m_preferredDisplayDestFbp)
+                m_hasPreferredDisplaySource = false;
+        }
+        m_run.insert(m_run.end(), m_vtxQueue, m_vtxQueue + 3);
+        if (m_run.size() >= kMaxRunTriangles * 3u)
+            flushTriangleRun();
+    }
+    else if (drawing && m_backend)
+    {
+        flushTriangleRun();
         GSPrimitiveBatch batch = buildDrawBatch(needed);
         updatePreferredDisplaySourceForDraw(batch);
         m_backend->Submit(batch);
@@ -1608,8 +1663,18 @@ void GS::vertexKick(bool drawing)
     }
 }
 
+void GS::flushTriangleRun()
+{
+    if (m_run.empty())
+        return;
+    if (m_backend)
+        m_backend->SubmitTriangles(m_runState, m_run.data(), static_cast<uint32_t>(m_run.size() / 3u));
+    m_run.clear();
+}
+
 void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
 {
+    flushTriangleRun();
     if (m_backend)
         m_backend->UploadImage(data, sizeBytes);
 }
@@ -1637,6 +1702,7 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
 {
     if (!backend)
         backend = std::make_unique<GSCpuBackend>();
+    backend = wrapWithGsStreamRecorderFromEnv(std::move(backend)); // PS2X_GS_RECORD
 
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
@@ -1681,6 +1747,13 @@ GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const
     batch.vertexCount = static_cast<uint8_t>(std::min(vertexCount, 3));
     for (int i = 0; i < batch.vertexCount; ++i)
         batch.vertices[static_cast<size_t>(i)] = m_vtxQueue[i];
+    batch.state = buildDrawState();
+    return batch;
+}
+
+GSDrawState GS::buildDrawState() const
+{
+    GSPrimitiveBatch batch{};
     batch.state.context = m_ctx[m_prim.ctxt ? 1 : 0];
     batch.state.prim = m_prim;
     batch.state.texa = m_texa;
@@ -1699,7 +1772,7 @@ GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const
     const uint8_t mmag = static_cast<uint8_t>((tex1 >> 5u) & 0x1u);
     const uint8_t mmin = static_cast<uint8_t>((tex1 >> 6u) & 0x7u);
     batch.state.linearFilter = mmag != 0u || mmin == 1u || (mmin & 0x4u) != 0u;
-    return batch;
+    return batch.state;
 }
 
 void GS::updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch)

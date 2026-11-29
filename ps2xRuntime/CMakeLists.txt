@@ -16,6 +16,8 @@ option(PS2X_ENABLE_IOP_RPC_TRACE "Log unhandled IOP/SIF RPC trace suggestions" O
 option(PS2X_STRICT_RETURN_DIAGNOSTICS "Route generated JR $ra returns through runtime branch diagnostics" OFF)
 option(PS2X_SHOW_WINDOWS_CONSOLE "Show a console window for ps2EntryRunner on Windows release builds" ON)
 option(PS2X_ENABLE_DEBUG_UI "Build the desktop runtime debug UI" ON)
+set(PS2X_HOST_BACKEND "raylib" CACHE STRING "Host platform layer (window, input, audio): raylib or sdl3")
+set_property(CACHE PS2X_HOST_BACKEND PROPERTY STRINGS raylib sdl3)
 
 if(PS2X_ENABLE_SCCACHE)
     find_program(PS2X_SCCACHE_PROGRAM sccache)
@@ -53,6 +55,15 @@ set(PS2X_VITA_TITLEID "RANJ00001" CACHE STRING "9-character Vita title id")
 set(PS2X_VITA_VERSION "01.00" CACHE STRING "Vita app version")
 set(PS2X_DEFAULT_BOOT_ELF "" CACHE STRING "Guest ELF path passed directly to main() when argv is unavailable")
 
+if((PS2X_IS_VITA OR PS2X_IS_ANDROID) AND NOT PS2X_HOST_BACKEND STREQUAL "raylib")
+    message(STATUS "PS2X_HOST_BACKEND=${PS2X_HOST_BACKEND} is desktop-only here; using raylib")
+    set(PS2X_HOST_BACKEND "raylib" CACHE STRING "" FORCE)
+endif()
+if(NOT PS2X_HOST_BACKEND MATCHES "^(raylib|sdl3)$")
+    message(FATAL_ERROR "PS2X_HOST_BACKEND must be raylib or sdl3 (got '${PS2X_HOST_BACKEND}')")
+endif()
+message(STATUS "PS2X host backend: ${PS2X_HOST_BACKEND}")
+
 if(PS2X_IS_VITA)
     if(NOT DEFINED ENV{VITASDK})
         message(FATAL_ERROR "VITASDK is not defined. Configure inside the VitaSDK environment or pass the Vita toolchain file.")
@@ -75,13 +86,42 @@ else()
         set(PLATFORM "Android" CACHE STRING "" FORCE)
     endif()
 
-    FetchContent_Declare(
-        raylib
-        GIT_REPOSITORY "https://github.com/raysan5/raylib.git"
-        GIT_TAG "5.5" # we will migrate to 4.2.0 later, trust me it will be better
-        GIT_PROGRESS TRUE
-    )
-    FetchContent_MakeAvailable(raylib)
+    if(PS2X_HOST_BACKEND STREQUAL "sdl3")
+        set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+        set(SDL_STATIC ON CACHE BOOL "" FORCE)
+        set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+        set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+        set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+        set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+        FetchContent_Declare(
+            SDL3
+            GIT_REPOSITORY "https://github.com/libsdl-org/SDL.git"
+            GIT_TAG "release-3.2.8"
+            GIT_SHALLOW TRUE
+            GIT_PROGRESS TRUE
+        )
+        FetchContent_MakeAvailable(SDL3)
+
+        # stb_image_write for PNG frame dumps (header-only).
+        FetchContent_Declare(
+            stb
+            GIT_REPOSITORY "https://github.com/nothings/stb.git"
+            GIT_TAG "fe3a2a73bfd5f38f8117d223896de72cc2aea30c"
+        )
+        FetchContent_GetProperties(stb)
+        if(NOT stb_POPULATED)
+            FetchContent_Populate(stb)
+        endif()
+        set(PS2X_STB_SOURCE_DIR "${stb_SOURCE_DIR}")
+    else()
+        FetchContent_Declare(
+            raylib
+            GIT_REPOSITORY "https://github.com/raysan5/raylib.git"
+            GIT_TAG "5.5" # we will migrate to 4.2.0 later, trust me it will be better
+            GIT_PROGRESS TRUE
+        )
+        FetchContent_MakeAvailable(raylib)
+    endif()
 
     if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_ANDROID)
         FetchContent_Declare(
@@ -107,29 +147,53 @@ else()
         )
         target_include_directories(imgui PUBLIC "${PS2X_IMGUI_SOURCE_DIR}")
 
-        FetchContent_Declare(
-            rlImGui
-            GIT_REPOSITORY https://github.com/raylib-extras/rlImGui.git
-            GIT_TAG "Raylib_5_5"
-            GIT_SHALLOW TRUE
-        )
-        FetchContent_GetProperties(rlImGui)
+        # Debug-UI glue for the selected host backend (ps2x::host::debugUi*).
+        if(PS2X_HOST_BACKEND STREQUAL "sdl3")
+            add_library(ps2_host_imgui STATIC
+                "${PS2X_IMGUI_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp"
+                "${PS2X_IMGUI_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp"
+                src/lib/host/host_sdl3_imgui.cpp
+                src/lib/host/host_sdl3_options.cpp
+            )
+            target_compile_definitions(ps2_host_imgui PRIVATE IMGUI_IMPL_OPENGL_ES3)
+            target_include_directories(ps2_host_imgui PUBLIC "${PS2X_IMGUI_SOURCE_DIR}/backends")
+            target_link_libraries(ps2_host_imgui PUBLIC imgui SDL3::SDL3-static ps2_host_backend ps2_settings)
+        else()
+            FetchContent_Declare(
+                rlImGui
+                GIT_REPOSITORY https://github.com/raylib-extras/rlImGui.git
+                GIT_TAG "Raylib_5_5"
+                GIT_SHALLOW TRUE
+            )
+            FetchContent_GetProperties(rlImGui)
 
-        if(NOT rlimgui_POPULATED)
-            FetchContent_Populate(rlImGui)
+            if(NOT rlimgui_POPULATED)
+                FetchContent_Populate(rlImGui)
+            endif()
+
+            set(PS2X_RLIMGUI_SOURCE_DIR "${rlimgui_SOURCE_DIR}")
+
+            add_library(rlImGui STATIC
+                "${PS2X_RLIMGUI_SOURCE_DIR}/rlImGui.cpp"
+            )
+            target_include_directories(rlImGui PUBLIC "${PS2X_RLIMGUI_SOURCE_DIR}")
+            target_link_libraries(rlImGui PUBLIC raylib imgui)
+
+            add_library(ps2_host_imgui STATIC src/lib/host/host_raylib_imgui.cpp)
+            target_link_libraries(ps2_host_imgui PUBLIC rlImGui)
         endif()
-
-        set(PS2X_RLIMGUI_SOURCE_DIR "${rlimgui_SOURCE_DIR}")
-
-        add_library(rlImGui STATIC
-            "${PS2X_RLIMGUI_SOURCE_DIR}/rlImGui.cpp"
-        )
-        target_include_directories(rlImGui PUBLIC "${PS2X_RLIMGUI_SOURCE_DIR}")
-        target_link_libraries(rlImGui PUBLIC raylib imgui)
+        target_include_directories(ps2_host_imgui PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/host")
     endif()
 endif()
 
 add_library(ps2_host_backend INTERFACE)
+
+# Player settings file (standard library only; the launcher builds the same source).
+add_library(ps2_settings STATIC src/lib/ps2_settings.cpp)
+target_include_directories(ps2_settings PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(ps2_settings PUBLIC cxx_std_20)
 
 set(PS2X_DEFAULT_BOOT_ELF_DEFINE "")
 
@@ -234,6 +298,14 @@ if(PS2X_IS_VITA)
         c
         pthread
     )
+elseif(PS2X_HOST_BACKEND STREQUAL "sdl3")
+    if(EMSCRIPTEN)
+        target_link_libraries(ps2_host_backend INTERFACE SDL3::SDL3-static)
+        target_link_options(ps2_host_backend INTERFACE -sMAX_WEBGL_VERSION=2 -sMIN_WEBGL_VERSION=2)
+    else()
+        find_library(PS2X_GLESV2_LIBRARY NAMES GLESv2 REQUIRED)
+        target_link_libraries(ps2_host_backend INTERFACE SDL3::SDL3-static ${PS2X_GLESV2_LIBRARY})
+    endif()
 else()
     target_link_libraries(ps2_host_backend INTERFACE raylib)
 
@@ -260,26 +332,42 @@ elseif(WIN32)
     set(FFMPEG_PREBUILT_URL
         "https://github.com/System233/ffmpeg-msvc-prebuilt/releases/download/${FFMPEG_PREBUILT_TAG}/ffmpeg-${FFMPEG_PREBUILT_TAG}-lgpl-amd64-shared.zip")
 
-    set(FFMPEG_PREFIX_DIR "${CMAKE_BINARY_DIR}/ThirdParty/ffmpeg-prefix")
-    set(FFMPEG_SOURCE_DIR "${FFMPEG_PREFIX_DIR}/src/ffmpeg_external")
-    set(FFMPEG_INCLUDE_DIR "${FFMPEG_SOURCE_DIR}/include")
-    set(FFMPEG_LIB_DIR "${FFMPEG_SOURCE_DIR}/bin")
-    set(FFMPEG_BIN_DIR "${FFMPEG_SOURCE_DIR}/bin")
+    set(PS2X_FFMPEG_DIR "" CACHE PATH
+        "A local FFmpeg install (include/, lib/*.lib, bin/*.dll); empty downloads a prebuilt one")
 
-    ExternalProject_Add(ffmpeg_external
-        URL "${FFMPEG_PREBUILT_URL}"
-        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-        PREFIX "${FFMPEG_PREFIX_DIR}"
-        CONFIGURE_COMMAND ""
-        BUILD_COMMAND ""
-        INSTALL_COMMAND ""
-        BUILD_BYPRODUCTS
-        "${FFMPEG_LIB_DIR}/avcodec.lib"
-        "${FFMPEG_LIB_DIR}/avformat.lib"
-        "${FFMPEG_LIB_DIR}/avutil.lib"
-        "${FFMPEG_LIB_DIR}/swresample.lib"
-        "${FFMPEG_LIB_DIR}/swscale.lib"
-    )
+    if(PS2X_FFMPEG_DIR)
+        set(FFMPEG_INCLUDE_DIR "${PS2X_FFMPEG_DIR}/include")
+        set(FFMPEG_LIB_DIR "${PS2X_FFMPEG_DIR}/lib")
+        if(NOT EXISTS "${FFMPEG_LIB_DIR}/avcodec.lib")
+            set(FFMPEG_LIB_DIR "${PS2X_FFMPEG_DIR}/bin")
+        endif()
+        set(FFMPEG_BIN_DIR "${PS2X_FFMPEG_DIR}/bin")
+        if(NOT EXISTS "${FFMPEG_LIB_DIR}/avcodec.lib")
+            message(FATAL_ERROR "PS2X_FFMPEG_DIR=${PS2X_FFMPEG_DIR} has no avcodec.lib in lib/ or bin/")
+        endif()
+        add_custom_target(ffmpeg_external)
+    else()
+        set(FFMPEG_PREFIX_DIR "${CMAKE_BINARY_DIR}/ThirdParty/ffmpeg-prefix")
+        set(FFMPEG_SOURCE_DIR "${FFMPEG_PREFIX_DIR}/src/ffmpeg_external")
+        set(FFMPEG_INCLUDE_DIR "${FFMPEG_SOURCE_DIR}/include")
+        set(FFMPEG_LIB_DIR "${FFMPEG_SOURCE_DIR}/bin")
+        set(FFMPEG_BIN_DIR "${FFMPEG_SOURCE_DIR}/bin")
+
+        ExternalProject_Add(ffmpeg_external
+            URL "${FFMPEG_PREBUILT_URL}"
+            DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+            PREFIX "${FFMPEG_PREFIX_DIR}"
+            CONFIGURE_COMMAND ""
+            BUILD_COMMAND ""
+            INSTALL_COMMAND ""
+            BUILD_BYPRODUCTS
+            "${FFMPEG_LIB_DIR}/avcodec.lib"
+            "${FFMPEG_LIB_DIR}/avformat.lib"
+            "${FFMPEG_LIB_DIR}/avutil.lib"
+            "${FFMPEG_LIB_DIR}/swresample.lib"
+            "${FFMPEG_LIB_DIR}/swscale.lib"
+        )
+    endif()
 
     # Link against the import libraries shipped with the Windows DLLs.
     add_library(ffmpeg_avcodec STATIC IMPORTED GLOBAL)
@@ -375,6 +463,9 @@ function(ps2x_stage_ffmpeg_runtime_dlls target_name)
     )
 endfunction()
 
+# VU1 programs of the game, translated by tools/vu1/lift_all.py (named in tools/vu1/program_names.py)
+file(GLOB PS2X_VU1_PROGRAMS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/vu/programs/vu1_*.cpp)
+
 add_library(ps2_runtime STATIC
     src/lib/game_overrides.cpp
     src/lib/gs/ps2_gif_arbiter.cpp
@@ -383,18 +474,39 @@ add_library(ps2_runtime STATIC
     src/lib/gs/ps2_gs_memory.cpp
     src/lib/gs/gs_frontend.cpp
     src/lib/gs/gs_cpu_backend.cpp
+    src/lib/gs/gs_local_memory.cpp
+    src/lib/gs/gs_stream.cpp
     src/lib/ps2_iop_host.cpp
     src/lib/ps2_memory.cpp
     src/lib/ps2_pad.cpp
     src/lib/ps2_rom_device.cpp
     src/lib/ps2_vfs.cpp
     src/lib/ps2_runtime.cpp
+    src/lib/ps2_savestate.cpp
+    src/lib/ps2_movie.cpp
+    src/lib/ps2_guest_memory.cpp
     src/lib/ps2_vif1_interpreter.cpp
     src/lib/vu/ps2_vu1_core.cpp
     src/lib/vu/ps2_vu1_upper.cpp
     src/lib/vu/ps2_vu1_lower.cpp
+    src/lib/vu/ps2_vu1_log.cpp
+    src/lib/vu/ps2_vu1_dispatch.cpp
+    src/lib/vu/programs/sprite_triangles.cpp
+    ${PS2X_VU1_PROGRAMS}
     src/lib/games_database.cpp
 )
+
+if(PS2X_HOST_BACKEND STREQUAL "sdl3")
+    target_sources(ps2_runtime PRIVATE src/lib/host/host_sdl3.cpp src/lib/gs/gs_gpu_backend.cpp)
+    # Private: keeps the recompiled-code target's flags (and its object cache) unchanged.
+    target_compile_definitions(ps2_runtime PRIVATE PS2X_HAS_GLES3=1)
+    target_include_directories(ps2_runtime PRIVATE "${PS2X_STB_SOURCE_DIR}")
+else()
+    target_sources(ps2_runtime PRIVATE src/lib/host/host_raylib.cpp)
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_sources(ps2_runtime PRIVATE src/lib/thread_profiler.cpp) # PS2X_PROFILE=1 sampling profiler
+endif()
 
 if(PS2X_ENABLE_RUNTIME_LOGS)
     target_compile_definitions(ps2_runtime PUBLIC
@@ -450,16 +562,58 @@ elseif(EXISTS "${ROOT_MAIN_CPP}")
     list(APPEND RUNNER_SRC_FILES "${ROOT_MAIN_CPP}")
 endif()
 
+# The lifted native files are a target of their own: each is its own translation unit (32 of them in one unity
+# file need ~13 GB of compiler memory), and a change of their number or options does not rebuild the recompiled code.
+set(SFC_NATIVE_AUTO_FILES ${RUNNER_SRC_FILES})
+list(FILTER SFC_NATIVE_AUTO_FILES INCLUDE REGEX "/sfc_native_auto_(support|clean_[a-z0-9_]+|(resume_)?[0-9]+)\\.cpp$")
+if(SFC_NATIVE_AUTO_FILES)
+    list(REMOVE_ITEM RUNNER_SRC_FILES ${SFC_NATIVE_AUTO_FILES})
+    add_library(sfc_native_code OBJECT ${SFC_NATIVE_AUTO_FILES})
+    set_target_properties(sfc_native_code PROPERTIES UNITY_BUILD OFF)
+    if(NOT MSVC)
+        target_compile_options(sfc_native_code PRIVATE -fwrapv) # the clean functions rely on 32-bit wrap-around, as the EE does
+    endif()
+    # -O1 without line tables halves their compile time and makes them smaller; release builds keep their own options.
+    if(CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo" AND NOT MSVC)
+        target_compile_options(sfc_native_code PRIVATE -O1 -g0)
+    endif()
+    if(PS2X_ENABLE_RUNNER_PCH)
+        target_precompile_headers(sfc_native_code PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime_macros.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime.h")
+    endif()
+    if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
+        target_compile_definitions(sfc_native_code PRIVATE PS2X_ENABLE_DEBUG_UI=1)
+    endif()
+    target_link_libraries(sfc_native_code PRIVATE ps2_runtime)
+    list(APPEND SFC_NATIVE_OBJECTS $<TARGET_OBJECTS:sfc_native_code>)
+    # Recompiled functions with a native version stay out of the program (98% of the recompiled code).
+    option(SFC_ORIGINALS "Also build the recompiled originals (for PS2X_NATIVE=0)" OFF)
+    if(NOT SFC_ORIGINALS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/sfc_lifted.txt")
+        file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/sfc_lifted.txt" SFC_LIFTED_FILES)
+        list(TRANSFORM SFC_LIFTED_FILES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/")
+        list(REMOVE_ITEM RUNNER_SRC_FILES ${SFC_LIFTED_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/register_functions.cpp")
+        target_compile_definitions(sfc_native_code PRIVATE SFC_NO_ORIGINALS=1)
+        set(SFC_NO_ORIGINALS ON)
+    endif()
+endif()
+
 if(PS2X_IS_ANDROID)
     add_library(ps2EntryRunner SHARED
         ${RUNNER_SRC_FILES}
+        ${SFC_NATIVE_OBJECTS}
     )
 
     target_link_options(ps2EntryRunner PRIVATE "-Wl,--undefined=ANativeActivity_onCreate")
 else()
     add_executable(ps2EntryRunner
         ${RUNNER_SRC_FILES}
+        ${SFC_NATIVE_OBJECTS}
     )
+endif()
+
+if(SFC_NO_ORIGINALS)
+    target_compile_definitions(ps2EntryRunner PRIVATE SFC_NO_ORIGINALS=1)
 endif()
 
 if(PS2X_ENABLE_RUNNER_UNITY_BUILD)
@@ -506,7 +660,22 @@ target_include_directories(ps2_runtime PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/Kernel
 )
 
-target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
+target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ps2_settings ffmpeg ps2_iop)
+
+# Save states are compressed with zstd when it is installed (src/lib/ps2_savestate.cpp); without it they are stored raw.
+find_path(PS2X_ZSTD_INCLUDE_DIR zstd.h)
+find_library(PS2X_ZSTD_LIBRARY zstd)
+if(PS2X_ZSTD_INCLUDE_DIR AND PS2X_ZSTD_LIBRARY)
+    target_include_directories(ps2_runtime PRIVATE "${PS2X_ZSTD_INCLUDE_DIR}")
+    target_link_libraries(ps2_runtime PRIVATE "${PS2X_ZSTD_LIBRARY}")
+    target_compile_definitions(ps2_runtime PRIVATE PS2X_HAS_ZSTD=1)
+endif()
+
+if(PS2X_HOST_BACKEND STREQUAL "sdl3" AND NOT PS2X_IS_ANDROID)
+    # Replays a GS stream recorded with PS2X_GS_RECORD (see include/runtime/gs/gs_stream.h).
+    add_executable(ps2x_gs_replay EXCLUDE_FROM_ALL src/tools/gs_replay.cpp src/tools/gs_catalogue.cpp)
+    target_link_libraries(ps2x_gs_replay PRIVATE ps2_runtime)
+endif()
 target_link_libraries(ps2EntryRunner
     PRIVATE
     ps2_runtime
@@ -516,7 +685,7 @@ if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
     target_sources(ps2EntryRunner PRIVATE
         src/lib/ps2_debug_panel.cpp
     )
-    target_link_libraries(ps2EntryRunner PRIVATE rlImGui imgui)
+    target_link_libraries(ps2EntryRunner PRIVATE ps2_host_imgui imgui)
     target_compile_definitions(ps2EntryRunner PRIVATE PS2X_ENABLE_DEBUG_UI=1)
 endif()
 
@@ -557,6 +726,9 @@ endif()
 if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
     EnableFastReleaseMode(ps2_runtime)
     EnableFastReleaseMode(ps2EntryRunner)
+    if(TARGET sfc_native_code)
+        EnableFastReleaseMode(sfc_native_code)
+    endif()
 
     if(WIN32 AND NOT PS2X_SHOW_WINDOWS_CONSOLE)
         if(MSVC)

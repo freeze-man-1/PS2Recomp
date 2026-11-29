@@ -36,6 +36,7 @@ public:
     bool empty() const { return m_queue.empty(); }
 
 private:
+    friend struct PS2SaveStateAccess; // ps2_savestate.cpp
     ProcessPacketFn m_processFn;
     std::vector<GifArbiterPacket> m_queue;
 

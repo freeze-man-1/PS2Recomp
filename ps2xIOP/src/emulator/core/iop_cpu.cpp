@@ -1,6 +1,8 @@
 #include "iop_cpu.h"
 #include "iop_memory.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 
 namespace ps2x::iop::detail
@@ -42,6 +44,28 @@ namespace ps2x::iop::detail
             cpu.cop0[14] = faultPc;
         }
         cpu.cop0[13] = cause;
+        if (code != 0u)
+        {
+            // PS2X_IOP_TRACE: report guest faults (break/syscall-less traps, bad accesses) once per PC.
+            static const bool trace = [] { const char *e = std::getenv("PS2X_IOP_TRACE"); return e && *e && *e != '0'; }();
+            static uint32_t lastPc = 0xFFFFFFFFu;
+            if (trace && code != 8u && faultPc != lastPc)
+            {
+                lastPc = faultPc;
+                std::fprintf(stderr, "[IOP:fault] code=%u epc=%08x bd=%d bad=%08x", code, cpu.cop0[14], delaySlot ? 1 : 0, badAddress.value_or(0u));
+                for (int r = 1; r < 32; ++r)
+                    std::fprintf(stderr, " r%d=%x", r, cpu.gpr[r]);
+                std::fprintf(stderr, "\n");
+                uint32_t words[0x58] = {};
+                if (m_memory.readRam(cpu.gpr[6] & 0x1FFFFFu, words, sizeof(words)))
+                {
+                    std::fprintf(stderr, "[IOP:fault] a2 dump:");
+                    for (uint32_t w : words)
+                        std::fprintf(stderr, " %x", w);
+                    std::fprintf(stderr, "\n");
+                }
+            }
+        }
         if (badAddress)
             cpu.cop0[8] = *badAddress;
         const uint32_t status = cpu.cop0[12];

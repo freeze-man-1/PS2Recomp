@@ -23,3 +23,8 @@ android/app/.cxx/
 android/local.properties
 android/.gradle/ 
 .idea/
+# Made from a game's own code on the player's machine (tools/vu1/lift_all.py, tools/setup/build_game.py in the game
+# repository): never publish. Untrack them with `git rm --cached` before a public push.
+ps2xRuntime/src/lib/vu/programs/vu1_*.cpp
+ps2xRuntime/src/lib/vu/programs/program_list.inc
+ps2xRuntime/src/clean

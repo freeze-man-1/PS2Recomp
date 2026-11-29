@@ -56,8 +56,14 @@ namespace ps2x::iop::detail
         [[nodiscard]] std::string readString(uint32_t address, size_t limit = 1024u) const;
 
         [[nodiscard]] uint32_t allocate(uint32_t size, uint32_t alignment = 16u, std::optional<uint32_t> fixed = std::nullopt);
+        uint32_t allocateBlock(uint32_t size, uint32_t alignment, std::optional<uint32_t> fixed);
         [[nodiscard]] bool freeAllocation(uint32_t address);
         [[nodiscard]] uint32_t maxFreeMemory() const;
+        // Module arena / heap share [kModuleLoadBase, HeapLimit): once [HeapBase, HeapLimit)
+        // is exhausted, allocate() grows a low heap downward from HeapBase toward the top of
+        // the loaded modules. The module loader must stay below lowHeapFloor().
+        void setModuleArenaTop(uint32_t top) noexcept { m_moduleArenaTop = top; }
+        [[nodiscard]] uint32_t lowHeapFloor() const noexcept { return m_lowHeapFloor; }
         [[nodiscard]] std::optional<Allocation> allocationContaining(uint32_t address) const;
 
         [[nodiscard]] uint32_t interruptStatus() const noexcept { return m_interruptStatus; }
@@ -69,6 +75,10 @@ namespace ps2x::iop::detail
 
         [[nodiscard]] std::optional<DmaStart> takeDmaStart() noexcept;
         [[nodiscard]] std::span<const uint8_t> ram() const noexcept { return m_ram; }
+
+        // Save states: RAM, scratchpad, hardware registers and the heap (appended to / read from a byte buffer).
+        void saveState(std::vector<uint8_t> &out) const;
+        [[nodiscard]] bool loadState(const std::vector<uint8_t> &in);
 
         [[nodiscard]] static uint32_t physicalAddress(uint32_t address) noexcept;
 
@@ -83,6 +93,8 @@ namespace ps2x::iop::detail
         std::unordered_map<uint32_t, uint32_t> m_hardware;
         std::vector<Allocation> m_allocations;
         uint32_t m_heapCursor = HeapBase;
+        uint32_t m_lowHeapFloor = HeapBase;
+        uint32_t m_moduleArenaTop = 0x00010000u;
         uint32_t m_interruptStatus = 0;
         uint32_t m_interruptMask = 0;
         uint32_t m_interruptControl = 1;

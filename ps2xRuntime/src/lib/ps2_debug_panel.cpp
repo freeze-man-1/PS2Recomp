@@ -12,8 +12,7 @@
 
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
 #include "imgui.h"
-#include "rlImGui.h"
-#include "raylib.h"
+#include "ps2_host_backend.h"
 #endif
 
 #include <algorithm>
@@ -2181,7 +2180,7 @@ void PS2DebugPanel::initialize()
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
     if (!m_initialized)
     {
-        rlImGuiSetup(true);
+        ps2x::host::debugUiSetup();
         m_initialized = true;
     }
 #endif
@@ -2192,32 +2191,47 @@ void PS2DebugPanel::shutdown()
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
     if (m_initialized)
     {
-        rlImGuiShutdown();
+        ps2x::host::debugUiShutdown();
         m_initialized = false;
     }
 #endif
 }
 
-void PS2DebugPanel::draw(PS2Runtime &runtime)
+bool PS2DebugPanel::update()
 {
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
     if (!m_initialized)
     {
-        return;
+        return false;
     }
-
-    if (IsKeyPressed(KEY_F1))
+    if (ps2x::host::keyPressed(ps2x::host::Key::F1))
     {
         toggleVisible();
     }
+    return m_visible;
+#else
+    return false;
+#endif
+}
 
-    if (!m_visible)
+void PS2DebugPanel::draw(PS2Runtime &runtime)
+{
+    if (!update())
     {
         return;
     }
+#if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
+    ps2x::host::debugUiBegin();
+    drawWindow(runtime);
+    ps2x::host::debugUiEnd();
+#else
+    (void)runtime;
+#endif
+}
 
-    rlImGuiBegin();
-
+void PS2DebugPanel::drawWindow(PS2Runtime &runtime)
+{
+#if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
     ImGui::SetNextWindowSize(ImVec2(780.0f, 620.0f), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("Runtime Debugger", &m_visible, ImGuiWindowFlags_MenuBar))
     {
@@ -2302,8 +2316,6 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
         }
     }
     ImGui::End();
-
-    rlImGuiEnd();
 #else
     (void)runtime;
 #endif

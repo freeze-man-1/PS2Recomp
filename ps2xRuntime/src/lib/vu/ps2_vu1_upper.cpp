@@ -1,3 +1,5 @@
+// The VU multiplies and adds in two steps: never fuse them.
+#pragma GCC optimize("fp-contract=off")
 #include "runtime/ps2_vu1.h"
 #include "ps2_vu1_detail.h"
 

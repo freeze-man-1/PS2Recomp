@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <deque>
 #include <filesystem>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <mutex>
@@ -160,8 +161,21 @@ inline int &depth()
     static thread_local int d = 0;
     return d;
 }
+// Per-function enter/exit tracing writes (and flushes) a line for every guest call: hundreds
+// of MB per minute and a ~10x slowdown. Opt in with PS2X_FUNC_TRACE=1.
+inline bool func_trace_enabled()
+{
+    static const bool enabled = []()
+    {
+        const char *v = std::getenv("PS2X_FUNC_TRACE");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return enabled;
+}
 inline void log_entry(const char *name)
 {
+    if (!func_trace_enabled())
+        return;
     for (int i = 0; i < depth(); ++i)
         log_stream() << '\t';
     log_stream() << ">> " << name << " enter\n";
@@ -170,6 +184,8 @@ inline void log_entry(const char *name)
 }
 inline void log_exit(const char *name)
 {
+    if (!func_trace_enabled())
+        return;
     depth()--;
     for (int i = 0; i < depth(); ++i)
         log_stream() << '\t';

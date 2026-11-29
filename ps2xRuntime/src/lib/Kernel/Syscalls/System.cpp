@@ -524,6 +524,10 @@ namespace ps2_syscalls
         if (stack == 0xFFFFFFFFu)
         {
             initialStack = sp;
+            // The main stack grows down from `sp`; interrupt/callback stacks are carved from
+            // the top of RAM downward and must stay above it (they used to walk into it once
+            // more than (RAM_END - sp) / 16 KB of them existed, corrupting saved $ra values).
+            runtime->raiseAsyncCallbackStackFloor(sp);
         }
         else if (stack != 0u)
         {
@@ -568,10 +572,12 @@ namespace ps2_syscalls
                           << " size=0x" << heapSize
                           << " runtimeBase=0x" << runtime->guestHeapBase()
                           << " runtimeEnd=0x" << runtime->guestHeapEnd()
+                          << " gameBase=0x" << runtime->gameHeapBase()
+                          << " gameLimit=0x" << runtime->gameHeapLimit()
                           << std::dec << std::endl;
             });
 
-            setReturnU32(ctx, runtime->guestHeapBase());
+            setReturnU32(ctx, runtime->gameHeapBase());
             return;
         }
 
@@ -586,7 +592,7 @@ namespace ps2_syscalls
         static constexpr uint32_t kDefaultGuestHeapEnd = 0x01F00000u;
 
         const uint32_t ret = runtime
-                                 ? runtime->guestHeapLimit()
+                                 ? runtime->gameHeapLimit()
                                  : kDefaultGuestHeapEnd;
 
         setReturnU32(ctx, ret);

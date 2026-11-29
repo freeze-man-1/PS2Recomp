@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <array>
+#include <cstring>
 
 #include "runtime/gs/ps2_gs_memory.h"
 
@@ -255,6 +257,72 @@ namespace GSMem
         }
     }
 
+    // Row versions of WriteCT32/ReadTexture: the page address is worked out once per page, not per pixel.
+    template<PixelStorageMode psm, typename Fn>
+    static void ForRow(const typename PixelStorageTraits<psm>::PageLookupTableT& table, u32 bp, u32 bw, u32 x, u32 y, u32 n, Fn&& fn)
+    {
+        using T = PixelStorageTraits<psm>;
+        constexpr auto extent = T::PageExtent();
+        const auto& row = table[bp % T::BlocksPerPage()][y % extent.y];
+        while (n != 0u)
+        {
+            const u32 px = x % extent.x;
+            const u32 run = std::min<u32>(n, extent.x - px);
+            const u32 base = static_cast<u32>(T::PageId(bp, bw, x, y) * T::PixelsPerPage());
+            for (u32 i = 0; i < run; ++i)
+                fn(base + row[px + i]);
+            x += run;
+            n -= run;
+        }
+    }
+
+    void WriteRowCT32(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 n, const u8* src)
+    {
+        ForRow<C32>(PageTableC32, bp, bw, x, y, n, [&](u32 addr) {
+            std::memcpy(&data[(addr * 4u) & (MEMORY_SIZE - 4u)], src, 4u);
+            src += 4u;
+        });
+    }
+
+    void WriteRowP8(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 n, const u8* src)
+    {
+        ForRow<P8>(PageTableP8, bp, bw, x, y, n, [&](u32 addr) { data[addr & (MEMORY_SIZE - 1u)] = *src++; });
+    }
+
+    // Reads through the texture page cache, like ReadTexture. False: no row version for this format.
+    bool ReadTextureRow(TexturePageCache& cache, const u8* data, u32 psm, u32 bp, u32 bw, u32 x, u32 y, u32 n, u32* out)
+    {
+        switch (static_cast<PixelStorageMode>(psm & 0x3Fu))
+        {
+        case C32:
+            ForRow<C32>(PageTableC32, bp, bw, x, y, n, [&](u32 addr) {
+                std::memcpy(out++, cache.Resolve(data, (addr * 4u) & (MEMORY_SIZE - 4u)), 4u); });
+            return true;
+        case P8:
+            ForRow<P8>(PageTableP8, bp, bw, x, y, n, [&](u32 addr) {
+                *out++ = *cache.Resolve(data, addr & (MEMORY_SIZE - 1u)); });
+            return true;
+        case P8H:
+            ForRow<P8H>(PageTableC32, bp, bw, x, y, n, [&](u32 addr) {
+                *out++ = *cache.Resolve(data, (addr * 4u + 3u) & (MEMORY_SIZE - 1u)); });
+            return true;
+        case P4:
+            ForRow<P4>(PageTableP4, bp, bw, x, y, n, [&](u32 addr) {
+                *out++ = (*cache.Resolve(data, (addr / 2u) & (MEMORY_SIZE - 1u)) >> ((addr & 1u) * 4u)) & 0x0Fu; });
+            return true;
+        case P4HL:
+        case P4HH:
+        {
+            const u32 shift = static_cast<PixelStorageMode>(psm & 0x3Fu) == PixelStorageMode::P4HH ? 4u : 0u;
+            ForRow<C32>(PageTableC32, bp, bw, x, y, n, [&](u32 addr) {
+                *out++ = (*cache.Resolve(data, (addr * 4u + 3u) & (MEMORY_SIZE - 1u)) >> shift) & 0x0Fu; });
+            return true;
+        }
+        default:
+            return false;
+        }
+    }
+
     void WriteCT32(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value)
     {
         PixelStorageTraits<C32>::Write(PageTableC32, data, bp, bw, x, y, value);
@@ -392,6 +460,38 @@ namespace GSMem
     u32 ReadNull(u8* data, u32 bp, u32 bw, u32 x, u32 y)
     {
         return 0;
+    }
+
+    namespace
+    {
+        template <PixelStorageMode Psm, typename Table>
+        u32 blockOf(const Table& table, u32 bp, u32 bw, u32 x, u32 y)
+        {
+            using T = PixelStorageTraits<Psm>;
+            const u32 bits = T::Address(table, bp, bw, x, y) * static_cast<u32>(UnpackedBitWidth(Psm)) + static_cast<u32>(T::BitOffset());
+            return ((bits / 8u) & static_cast<u32>(MEMORY_SIZE - 1u)) >> 8u;
+        }
+    }
+
+    u32 BlockIndex(u32 psm, u32 bp, u32 bw, u32 x, u32 y)
+    {
+        switch (psm)
+        {
+        case 0x00: return blockOf<C32>(PageTableC32, bp, bw, x, y);
+        case 0x01: return blockOf<C24>(PageTableC32, bp, bw, x, y);
+        case 0x02: return blockOf<C16>(PageTableC16, bp, bw, x, y);
+        case 0x0A: return blockOf<C16S>(PageTableC16S, bp, bw, x, y);
+        case 0x13: return blockOf<P8>(PageTableP8, bp, bw, x, y);
+        case 0x14: return blockOf<P4>(PageTableP4, bp, bw, x, y);
+        case 0x1B: return blockOf<P8H>(PageTableC32, bp, bw, x, y);
+        case 0x24: return blockOf<P4HL>(PageTableC32, bp, bw, x, y);
+        case 0x2C: return blockOf<P4HH>(PageTableC32, bp, bw, x, y);
+        case 0x30: return blockOf<Z32>(PageTableZ32, bp, bw, x, y);
+        case 0x31: return blockOf<Z24>(PageTableZ32, bp, bw, x, y);
+        case 0x32: return blockOf<Z16>(PageTableZ16, bp, bw, x, y);
+        case 0x3A: return blockOf<Z16S>(PageTableZ16S, bp, bw, x, y);
+        default: return blockOf<C32>(PageTableC32, bp, bw, x, y);
+        }
     }
 }
 

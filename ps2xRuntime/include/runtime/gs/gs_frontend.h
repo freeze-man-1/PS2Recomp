@@ -171,12 +171,19 @@ private:
     void processImageData(const uint8_t *data, uint32_t sizeBytes);
     bool tryProcessNativeImageUploadPacket(const uint8_t *data, uint32_t sizeBytes);
     GSPrimitiveBatch buildDrawBatch(int vertexCount) const;
+    GSDrawState buildDrawState() const;
+    // Triangles drawn under one unchanged state are collected and handed to the backend in one
+    // SubmitTriangles() call. A run ends at any register write that is not a vertex attribute, at
+    // image data, and before every public entry point returns, so the backend sees the same calls
+    // in the same order as one Submit() per triangle. PS2X_GS_RUNS=0 turns it off.
+    void flushTriangleRun();
     void updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch);
     GSPresentationRequest buildPresentationRequestUnlocked() const;
 
 
     GSContext &activeContext();
 
+    friend struct PS2SaveStateAccess; // ps2_savestate.cpp
     uint8_t *m_localMemoryStorage = nullptr;
     uint32_t m_localMemorySize = 0u;
     struct GSRegisters *m_privRegs = nullptr;
@@ -210,6 +217,11 @@ private:
     GSTrxReg m_trxreg{};
     uint32_t m_trxdir = 3;
 
+
+    static constexpr uint32_t kMaxRunTriangles = 512u;
+    std::vector<GSVertex> m_run;
+    GSDrawState m_runState{};
+    bool m_runsEnabled = true;
 
     static constexpr int kMaxVerts = 6;
     GSVertex m_vtxQueue[kMaxVerts];

@@ -478,6 +478,19 @@ namespace ps2_stubs
         }
     }
 
+    void memoryCardAbandon()
+    {
+        std::lock_guard<std::mutex> lock(g_mcStateMutex);
+        closeMcFilesLocked();
+        g_mcCommandPending = false;
+    }
+
+    bool memoryCardBusy()
+    {
+        std::lock_guard<std::mutex> lock(g_mcStateMutex);
+        return g_mcCommandPending || !g_mcFiles.empty();
+    }
+
     MemoryCardDebugSnapshot getMemoryCardDebugSnapshot()
     {
         MemoryCardDebugSnapshot snapshot{};
@@ -699,8 +712,10 @@ namespace ps2_stubs
         const int32_t port = static_cast<int32_t>(getRegU32(ctx, 4));
         const int32_t slot = static_cast<int32_t>(getRegU32(ctx, 5));
         const std::string rawPath = readPs2CStringBounded(rdram, getRegU32(ctx, 6), kMcMaxPathLen);
+        const uint32_t mode = getRegU32(ctx, 7); // 0 starts a listing, anything else continues it
         const int32_t maxEntries = static_cast<int32_t>(getRegU32(ctx, 8));
         const uint32_t tableAddr = getRegU32(ctx, 9);
+        static size_t s_cursor[2] = {}; // next entry per port (under g_mcStateMutex)
 
         std::vector<SceMcTblGetDir> entries;
         int32_t result = kMcResultNoEntry;
@@ -821,15 +836,19 @@ namespace ps2_stubs
                             entries.push_back(tableEntry);
                         }
 
+                        size_t &cursor = s_cursor[static_cast<size_t>(port) & 1u];
+                        cursor = mode == 0u ? 0u : std::min(cursor, entries.size());
                         const size_t entryCount =
-                            std::min(entries.size(), maxEntries > 0 ? static_cast<size_t>(maxEntries) : 0u);
+                            std::min(entries.size() - cursor, maxEntries > 0 ? static_cast<size_t>(maxEntries) : 0u);
+                        const size_t first = cursor;
+                        cursor += entryCount;
                         if (entryCount == 0u || tableAddr == 0u)
                         {
                             result = static_cast<int32_t>(entryCount);
                         }
                         else if (uint8_t *dst = getMemPtr(rdram, tableAddr))
                         {
-                            std::memcpy(dst, entries.data(), entryCount * sizeof(SceMcTblGetDir));
+                            std::memcpy(dst, entries.data() + first, entryCount * sizeof(SceMcTblGetDir));
                             result = static_cast<int32_t>(entryCount);
                         }
                         else

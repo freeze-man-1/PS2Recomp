@@ -1,3 +1,5 @@
+#include <cstring>
+#include <cstdio>
 #include "iop_sysclib.h"
 
 #include "../core/iop_cpu.h"
@@ -21,6 +23,7 @@ namespace ps2x::iop::detail
         const uint32_t a0 = cpu.gpr[4];
         const uint32_t a1 = cpu.gpr[5];
         const uint32_t a2 = cpu.gpr[6];
+        const uint32_t a3 = cpu.gpr[7];
         const auto setV0 = [&](uint32_t value)
         {
             cpu.gpr[2] = value;
@@ -124,15 +127,87 @@ namespace ps2x::iop::detail
         case 18: // prnt
             setV0(0);
             return true;
-        case 19: // sprintf: preserve useful literal formats even before full vararg formatting.
-        case 42: // vsprintf fallback: copy format literal.
+        case 19: // sprintf(buf, fmt, ...): varargs in a2, a3, then the stack from sp+16 (o32)
+        case 42: // vsprintf(buf, fmt, va_list)
         {
-            const std::string format = m_memory.readString(a1, 4096u);
-            for (size_t i = 0; i <= format.size(); ++i)
+            uint32_t argIndex = 0u;
+            auto nextArg = [&]() -> uint32_t
             {
-                m_memory.write8(a0 + static_cast<uint32_t>(i), i < format.size() ? static_cast<uint8_t>(format[i]) : 0u);
+                const uint32_t i = argIndex++;
+                if (ordinal == 42u)
+                    return m_memory.read32(a2 + i * 4u);
+                if (i == 0u)
+                    return a2;
+                if (i == 1u)
+                    return a3;
+                return m_memory.read32(cpu.gpr[29] + 16u + (i - 2u) * 4u);
+            };
+            const std::string format = m_memory.readString(a1, 4096u);
+            std::string out;
+            for (size_t i = 0; i < format.size(); ++i)
+            {
+                if (format[i] != '%')
+                {
+                    out.push_back(format[i]);
+                    continue;
+                }
+                size_t j = i + 1;
+                std::string spec = "%";
+                while (j < format.size() && std::strchr("-+ #0", format[j]))
+                    spec.push_back(format[j++]);
+                while (j < format.size() && (std::isdigit(static_cast<unsigned char>(format[j])) || format[j] == '.' || format[j] == '*'))
+                {
+                    if (format[j] == '*')
+                        spec += std::to_string(static_cast<int32_t>(nextArg()));
+                    else
+                        spec.push_back(format[j]);
+                    ++j;
+                }
+                while (j < format.size() && (format[j] == 'l' || format[j] == 'h'))
+                    ++j;
+                if (j >= format.size())
+                    break;
+                const char conv = format[j];
+                char buffer[512];
+                buffer[0] = 0;
+                switch (conv)
+                {
+                case 'd':
+                case 'i':
+                    std::snprintf(buffer, sizeof(buffer), (spec + "d").c_str(), static_cast<int32_t>(nextArg()));
+                    break;
+                case 'u':
+                case 'x':
+                case 'X':
+                case 'o':
+                    std::snprintf(buffer, sizeof(buffer), (spec + conv).c_str(), static_cast<unsigned>(nextArg()));
+                    break;
+                case 'p':
+                    std::snprintf(buffer, sizeof(buffer), "%x", static_cast<unsigned>(nextArg()));
+                    break;
+                case 'c':
+                    std::snprintf(buffer, sizeof(buffer), (spec + "c").c_str(), static_cast<int>(nextArg() & 0xFFu));
+                    break;
+                case 's':
+                {
+                    const std::string text = m_memory.readString(nextArg(), 4096u);
+                    std::snprintf(buffer, sizeof(buffer), (spec + "s").c_str(), text.c_str());
+                    break;
+                }
+                case '%':
+                    buffer[0] = '%';
+                    buffer[1] = 0;
+                    break;
+                default:
+                    std::snprintf(buffer, sizeof(buffer), "%%%c", conv);
+                    break;
+                }
+                out += buffer;
+                i = j;
             }
-            setV0(static_cast<uint32_t>(format.size()));
+            for (size_t i = 0; i <= out.size(); ++i)
+                m_memory.write8(a0 + static_cast<uint32_t>(i), i < out.size() ? static_cast<uint8_t>(out[i]) : 0u);
+            setV0(static_cast<uint32_t>(out.size()));
             return true;
         }
         case 20:
@@ -294,9 +369,47 @@ namespace ps2x::iop::detail
                       : a0 + static_cast<uint32_t>(position));
             return true;
         }
-        case 35: // strtok state is intentionally not shared across modules yet.
-            setV0(0);
+        case 35: // strtok(str, delim): one saved position, like the single-threaded IOP C library
+        {
+            auto isDelim = [&](uint8_t c)
+            {
+                for (uint32_t i = 0; i < 256u; ++i)
+                {
+                    const uint8_t d = m_memory.read8(a1 + i);
+                    if (d == 0u)
+                        return false;
+                    if (d == c)
+                        return true;
+                }
+                return false;
+            };
+            uint32_t p = a0 != 0u ? a0 : m_strtokNext;
+            if (p == 0u)
+            {
+                setV0(0);
+                return true;
+            }
+            while (m_memory.read8(p) != 0u && isDelim(m_memory.read8(p)))
+                ++p;
+            if (m_memory.read8(p) == 0u)
+            {
+                m_strtokNext = 0u;
+                setV0(0);
+                return true;
+            }
+            const uint32_t token = p;
+            while (m_memory.read8(p) != 0u && !isDelim(m_memory.read8(p)))
+                ++p;
+            if (m_memory.read8(p) != 0u)
+            {
+                m_memory.write8(p, 0u);
+                m_strtokNext = p + 1u;
+            }
+            else
+                m_strtokNext = 0u;
+            setV0(token);
             return true;
+        }
         case 36:
         case 38: // strtol / strtoul
         {

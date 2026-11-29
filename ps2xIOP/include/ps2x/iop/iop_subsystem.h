@@ -41,6 +41,11 @@ namespace ps2x::iop
         [[nodiscard]] bool zeroMemory(uint32_t address, size_t size);
         [[nodiscard]] bool isMemoryRange(uint32_t address, size_t size) const;
 
+        // Save states: IOP memory and its heap. The IOP emulator runs no code for games whose modules are all
+        // answered natively, so memory is all of its state that changes after boot.
+        void saveMemoryState(std::vector<uint8_t> &out) const;
+        [[nodiscard]] bool loadMemoryState(const std::vector<uint8_t> &in);
+
         [[nodiscard]] DebugSnapshot debugSnapshot() const;
 
     private:

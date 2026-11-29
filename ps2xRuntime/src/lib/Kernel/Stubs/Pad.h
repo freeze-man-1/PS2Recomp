@@ -78,4 +78,6 @@ namespace ps2_stubs
     PadDebugSnapshot getPadDebugSnapshot();
     void setPadOverrideState(uint16_t buttons, uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry);
     void clearPadOverrideState();
+    // What port 1 would read now from the host (backend, gamepad, keyboard), ignoring the override. Active-low buttons.
+    void readLivePadInput(PS2Runtime *runtime, uint16_t &buttons, uint8_t &lx, uint8_t &ly, uint8_t &rx, uint8_t &ry);
 }

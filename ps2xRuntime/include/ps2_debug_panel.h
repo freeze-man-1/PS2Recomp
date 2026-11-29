@@ -9,6 +9,10 @@ public:
     void initialize();
     void shutdown();
     void draw(PS2Runtime &runtime);
+    // draw() in two parts, for hosts that share one ImGui frame with other overlays: update() handles the F1 toggle
+    // and says whether the window is shown; drawWindow() draws it inside a frame the caller opened.
+    bool update();
+    void drawWindow(PS2Runtime &runtime);
 
     bool isVisible() const { return m_visible; }
     void setVisible(bool visible) { m_visible = visible; }

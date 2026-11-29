@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdlib>
 #include <cstddef>
 #include <array>
 #include <cstdint>
@@ -99,6 +100,18 @@ enum GSRegId : uint8_t
     GS_REG_FINISH = 0x61,
     GS_REG_LABEL = 0x62,
 };
+
+// PS2X_GS_ZFRAC (default 1): keep the 4 bits below Z that a packed XYZF2 carries when the VU converted Z with FTOI4.
+// The GS drops them; keeping them settles depth ties the game's integer Z leaves to rounding (Spectral Force
+// Chronicle's irises sit less than one unit in front of the face). 0 gives the hardware's integer Z.
+inline bool gsKeepZFraction()
+{
+    static const bool keep = [] {
+        const char *v = std::getenv("PS2X_GS_ZFRAC");
+        return v == nullptr || v[0] != '0';
+    }();
+    return keep;
+}
 
 struct GSVertex
 {

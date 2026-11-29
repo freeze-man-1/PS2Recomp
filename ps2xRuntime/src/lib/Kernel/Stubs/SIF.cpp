@@ -303,14 +303,26 @@ namespace ps2_stubs
     {
         (void)rdram;
         const uint32_t reqSize = getRegU32(ctx, 4);
-        setReturnU32(ctx, runtime ? runtime->allocateIopMemory(reqSize, 64u) : 0u);
+        const uint32_t addr = runtime ? runtime->allocateIopMemory(reqSize, 64u) : 0u;
+        if (addr == 0u)
+        {
+            std::cerr << "[sif] sceSifAllocIopHeap(size=0x" << std::hex << reqSize
+                      << ") failed ra=0x" << getRegU32(ctx, 31) << std::dec << std::endl;
+        }
+        setReturnU32(ctx, addr);
     }
 
     void sceSifAllocSysMemory(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         (void)rdram;
         const uint32_t size = getRegU32(ctx, 5);
-        setReturnU32(ctx, runtime ? runtime->allocateIopMemory(size, 64u) : 0u);
+        const uint32_t addr = runtime ? runtime->allocateIopMemory(size, 64u) : 0u;
+        if (addr == 0u)
+        {
+            std::cerr << "[sif] sceSifAllocSysMemory(mode=" << getRegU32(ctx, 4) << ", size=0x" << std::hex << size
+                      << ") failed ra=0x" << getRegU32(ctx, 31) << std::dec << std::endl;
+        }
+        setReturnU32(ctx, addr);
     }
 
     void sceSifBindRpc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

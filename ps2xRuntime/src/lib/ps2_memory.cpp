@@ -1,8 +1,11 @@
+#include <utility>
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_address.h"
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -10,9 +13,35 @@
 #include <string>
 #include <vector>
 
+// Read position in m_path3MaskedFifo: one window takes a packet from the front of a queue that can hold
+// megabytes, so the rest is not moved down until the queue is empty.
+static size_t g_path3FifoHead = 0u;
+// Buffers of finished DMA chains, kept for the next ones: they are megabytes every frame.
+static std::vector<std::vector<uint8_t>> g_spareChainBufs;
+static std::vector<uint8_t> takeChainBuf()
+{
+    if (g_spareChainBufs.empty())
+        return {};
+    // The biggest one, so a short chain does not make a long one grow again.
+    size_t best = 0u;
+    for (size_t i = 1u; i < g_spareChainBufs.size(); ++i)
+        if (g_spareChainBufs[i].capacity() > g_spareChainBufs[best].capacity())
+            best = i;
+    std::vector<uint8_t> buf = std::move(g_spareChainBufs[best]);
+    g_spareChainBufs.erase(g_spareChainBufs.begin() + static_cast<std::ptrdiff_t>(best));
+    buf.clear();
+    return buf;
+}
+static void giveChainBuf(std::vector<uint8_t> &&buf)
+{
+    if (buf.capacity() != 0u && g_spareChainBufs.size() < 4u)
+        g_spareChainBufs.push_back(std::move(buf));
+}
+static uint32_t *g_gifStat = nullptr;
+
 namespace
 {
-    inline void inRange(uint32_t offset, size_t bytes, size_t regionSize, const char *op, uint32_t address)
+    __attribute__((always_inline)) inline void inRange(uint32_t offset, size_t bytes, size_t regionSize, const char *op, uint32_t address)
     {
         if (static_cast<uint64_t>(offset) + static_cast<uint64_t>(bytes) > static_cast<uint64_t>(regionSize))
         {
@@ -329,6 +358,7 @@ bool PS2Memory::initialize(size_t ramSize)
     m_codeRegions.clear();
     m_path3Masked = false;
     m_path3MaskedFifo.clear();
+    g_path3FifoHead = 0u;
     m_vif1PendingPath2ImageQwc = 0u;
     m_vif1PendingPath2DirectHl = false;
     resetEeTimers();
@@ -355,6 +385,7 @@ bool PS2Memory::initialize(size_t ramSize)
 
         // Initialize I/O registers
         m_ioRegisters.clear();
+        g_gifStat = nullptr;
 
         // Initialize GS registers
         memset(&gs_regs, 0, sizeof(gs_regs));
@@ -402,6 +433,16 @@ bool PS2Memory::initialize(size_t ramSize)
 void PS2Memory::resetEeTimers() noexcept
 {
     m_eeTimers = {};
+    m_eeTimerPending = 0u;
+    m_eeTimerDeadline = 0u;
+}
+
+void PS2Memory::flushEeTimers() noexcept
+{
+    // Nothing can be due before the deadline, so applying what is pending raises no interrupt.
+    if (m_eeTimerPending != 0u)
+        (void)applyEeTimers(std::exchange(m_eeTimerPending, 0u));
+    m_eeTimerDeadline = 0u; // the caller may change a timer: work it out again at the next step
 }
 
 uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
@@ -413,10 +454,27 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
 
     constexpr uint32_t kGifStat = 0x10003020u;
     constexpr uint32_t kGifFqcMask = 0x1F000000u;
-    auto gifStatIt = m_ioRegisters.find(kGifStat);
-    if (gifStatIt != m_ioRegisters.end())
-        gifStatIt->second &= ~kGifFqcMask;
+    // Runs at every scheduler checkpoint: remember where the register lives (map nodes do not move).
+    if (g_gifStat == nullptr)
+    {
+        auto gifStatIt = m_ioRegisters.find(kGifStat);
+        if (gifStatIt != m_ioRegisters.end())
+            g_gifStat = &gifStatIt->second;
+    }
+    if (g_gifStat != nullptr)
+        *g_gifStat &= ~kGifFqcMask;
 
+    m_eeTimerPending += eeCycles;
+    if (m_eeTimerPending < m_eeTimerDeadline)
+        return 0u;
+    const uint32_t mask = applyEeTimers(std::exchange(m_eeTimerPending, 0u));
+    const uint64_t next = cyclesUntilNextEeTimerInterrupt();
+    m_eeTimerDeadline = next; // nothing is pending now: exact
+    return mask;
+}
+
+uint32_t PS2Memory::applyEeTimers(uint64_t eeCycles) noexcept
+{
     uint32_t interruptMask = 0u;
     for (size_t index = 0; index < m_eeTimers.size(); ++index)
     {
@@ -519,7 +577,9 @@ uint64_t PS2Memory::cyclesUntilNextEeTimerInterrupt() const noexcept
         const uint64_t cycles = (numerator + clockHz - 1u) / clockHz;
         nearest = std::min(nearest, std::max<uint64_t>(1u, cycles));
     }
-    return nearest;
+    if (nearest == std::numeric_limits<uint64_t>::max())
+        return nearest;
+    return nearest > m_eeTimerPending ? nearest - m_eeTimerPending : 1u; // counted from the state with nothing pending
 }
 
 bool PS2Memory::isScratchpad(uint32_t address) const
@@ -1128,6 +1188,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
     {
+        flushEeTimers();
         EeTimer &timer = m_eeTimers[timerIndex];
         switch (timerOffset)
         {
@@ -1344,8 +1405,12 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     uint32_t asr1 = m_ioRegisters[channelBase + 0x50];
                     uint32_t asp = (chcr >> 4) & 0x3u;
                     const bool tieEnabled = (chcr & (1u << 7)) != 0u;
-                    const int kMaxChainTags = 4096;
-                    std::vector<uint8_t> chainBuf;
+                    const int kMaxChainTags = 1 << 16; // only a guard against endless chains: busy scenes need more than 4096
+                    std::vector<uint8_t> chainBuf = takeChainBuf();
+                    // VIF1 chains are parsed in place: they are processed below, before the game runs again.
+                    static const bool s_gatherVif = [] { const char *e = std::getenv("PS2X_VIF_GATHER"); return e && e[0] == '1'; }();
+                    const bool vifInPlace = channelBase == 0x10009000u && !s_gatherVif;
+                    std::vector<VifSegment> vifSegments;
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
                     {
@@ -1376,7 +1441,10 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                                 chunk = maxSz2 - src;
                             if (chunk == 0)
                                 break;
-                            chainBuf.insert(chainBuf.end(), base2 + src, base2 + src + chunk);
+                            if (vifInPlace)
+                                vifSegments.push_back({base2 + src, chunk});
+                            else
+                                chainBuf.insert(chainBuf.end(), base2 + src, base2 + src + chunk);
                             bytes -= chunk;
                             src += chunk;
                         }
@@ -1395,7 +1463,10 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
                         // CHCR.TTE sends the DMAtag's upper 64 bits to the channel before
                         // the tag payload. VIF chains use those bytes for two VIFcodes.
-                        chainBuf.insert(chainBuf.end(), localBase + tagPhys + 8u, localBase + tagPhys + 16u);
+                        if (vifInPlace)
+                            vifSegments.push_back({localBase + tagPhys + 8u, 8u});
+                        else
+                            chainBuf.insert(chainBuf.end(), localBase + tagPhys + 8u, localBase + tagPhys + 16u);
                     };
 
                     const bool isVifChannel =
@@ -1521,6 +1592,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             break;
                     }
 
+                    if (tagsProcessed >= kMaxChainTags)
+                        std::fprintf(stderr, "[dmac] chain on channel %08x cut after %d tags\n", channelBase, tagsProcessed);
                     m_ioRegisters[channelBase + 0x30] = tagAddr;
                     m_ioRegisters[channelBase + 0x40] = asr0;
                     m_ioRegisters[channelBase + 0x50] = asr1;
@@ -1528,6 +1601,14 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     chcr = (chcr & 0x0000FFFFu) | (lastTagUpper << 16);
                     m_ioRegisters[channelBase + 0x00] = chcr;
 
+                    if (!vifSegments.empty())
+                    {
+                        PendingTransfer pt;
+                        pt.vifSegments = std::move(vifSegments);
+                        m_pendingVif1Transfers.push_back(std::move(pt));
+                    }
+                    if (chainBuf.empty())
+                        giveChainBuf(std::move(chainBuf)); // unused: back to the pool
                     if (!chainBuf.empty())
                     {
                         PendingTransfer pt;
@@ -1686,7 +1767,11 @@ void PS2Memory::processPendingTransfers()
         {
             m_seenGifCopy = true;
             m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
-            submitGifPacket(GifPathId::Path3, p.chainData.data(), static_cast<uint32_t>(p.chainData.size()), false);
+            if (m_path3Masked && m_path3MaskedFifo.empty() && p.chainData.size() >= 16u)
+                m_path3MaskedFifo.swap(p.chainData); // the whole chain waits: take its buffer
+            else
+                submitGifPacket(GifPathId::Path3, p.chainData.data(), static_cast<uint32_t>(p.chainData.size()), false);
+            giveChainBuf(std::move(p.chainData));
         }
         else if (p.qwc > 0)
         {
@@ -1804,9 +1889,12 @@ void PS2Memory::processPendingTransfers()
     const bool hadVif1 = !m_pendingVif1Transfers.empty();
     for (auto &p : m_pendingVif1Transfers)
     {
-        if (!p.chainData.empty())
+        if (!p.vifSegments.empty())
+            processVIF1Segments(p.vifSegments.data(), p.vifSegments.size());
+        else if (!p.chainData.empty())
         {
             processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
+            giveChainBuf(std::move(p.chainData));
         }
         else if (p.qwc > 0)
         {
@@ -1923,21 +2011,52 @@ void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
 {
     if (m_path3Masked || m_path3MaskedFifo.empty())
         return;
+    releaseMaskedPath3(0xFFFFFFFFu, drainImmediately);
+}
 
-    auto emit = [&](const uint8_t *packetData, uint32_t packetSize)
+// MSKPATH3 takes effect between GS packets: PATH3 stops after the GIFtag with EOP that ends the current
+// packet. Streaming code unmasks, waits a few NOPs for the transfer to start and masks again, so each window
+// lets one queued packet through; releasing all of them would overwrite textures before they are drawn with.
+void PS2Memory::releaseMaskedPath3(uint32_t windowQwc, bool drainImmediately)
+{
+    static const bool log = std::getenv("PS2X_PATH3_LOG") != nullptr;
+    const std::vector<uint8_t> &fifo = m_path3MaskedFifo;
+    const size_t begin = g_path3FifoHead;
+    size_t pos = begin;
+    uint32_t packets = 0u;
+    while (pos + 16u <= fifo.size() && (packets == 0u || (pos - begin) / 16u < windowQwc))
     {
-        if (m_gifArbiter)
-            m_gifArbiter->submit(GifPathId::Path3, packetData, packetSize, false);
+        const size_t start = pos;
+        bool eop = false;
+        while (!eop && pos + 16u <= fifo.size())
+        {
+            uint64_t tag = 0u;
+            std::memcpy(&tag, fifo.data() + pos, sizeof(tag));
+            const uint64_t nloop = tag & 0x7FFFu;
+            const uint32_t flg = static_cast<uint32_t>((tag >> 58) & 3u);
+            const uint64_t nreg = ((tag >> 60) & 0xFu) != 0u ? (tag >> 60) & 0xFu : 16u;
+            const uint64_t qwc = flg == 0u ? nloop * nreg : flg == 1u ? (nloop * nreg + 1u) / 2u : nloop;
+            eop = (tag & 0x8000u) != 0u;
+            pos = std::min<size_t>(fifo.size(), pos + 16u + static_cast<size_t>(qwc) * 16u);
+        }
+        if (m_gifArbiter && drainImmediately && m_gifArbiter->empty() && m_gifPacketCallback && pos - start >= 16u)
+            m_gifPacketCallback(fifo.data() + start, static_cast<uint32_t>(pos - start));
+        else if (m_gifArbiter)
+            m_gifArbiter->submit(GifPathId::Path3, fifo.data() + start, static_cast<uint32_t>(pos - start), false);
         else if (m_gifPacketCallback)
-            m_gifPacketCallback(packetData, packetSize);
-    };
-
-    for (const auto &packet : m_path3MaskedFifo)
-    {
-        if (packet.size() >= 16u)
-            emit(packet.data(), static_cast<uint32_t>(packet.size()));
+            m_gifPacketCallback(fifo.data() + start, static_cast<uint32_t>(pos - start));
+        ++packets;
+        if (log)
+            std::fprintf(stderr, "[path3] window=%u packet qwc=%zu\n", windowQwc, (pos - start) / 16u);
     }
-    m_path3MaskedFifo.clear();
+    if (log)
+        std::fprintf(stderr, "[path3] window=%u released %u left=%zu\n", windowQwc, packets, (fifo.size() - pos) / 16u);
+    g_path3FifoHead = pos;
+    if (pos + 16u > fifo.size())
+    {
+        m_path3MaskedFifo.erase(m_path3MaskedFifo.begin(), m_path3MaskedFifo.begin() + static_cast<std::ptrdiff_t>(pos));
+        g_path3FifoHead = 0u;
+    }
 
     if (m_gifArbiter && drainImmediately)
         m_gifArbiter->drain();
@@ -1952,12 +2071,17 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
     {
         if (m_path3Masked)
         {
-            m_path3MaskedFifo.emplace_back(data, data + sizeBytes);
+            m_path3MaskedFifo.insert(m_path3MaskedFifo.end(), data, data + sizeBytes);
             return;
         }
         flushMaskedPath3Packets(false);
     }
 
+    if (m_gifArbiter && drainImmediately && m_gifArbiter->empty() && m_gifPacketCallback)
+    {
+        m_gifPacketCallback(data, sizeBytes); // nothing to arbitrate with: no copy
+        return;
+    }
     if (m_gifArbiter)
         m_gifArbiter->submit(pathId, data, sizeBytes, path2DirectHl);
     else if (m_gifPacketCallback)
@@ -2284,6 +2408,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
     {
+        flushEeTimers();
         const EeTimer &timer = m_eeTimers[timerIndex];
         switch (timerOffset)
         {

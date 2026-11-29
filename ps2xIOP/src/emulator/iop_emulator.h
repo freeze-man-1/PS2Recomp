@@ -35,6 +35,8 @@ namespace ps2x::iop::detail
         [[nodiscard]] bool writeMemory(uint32_t address, const void *source, size_t size);
         [[nodiscard]] bool zeroMemory(uint32_t address, size_t size);
         [[nodiscard]] bool isMemoryRange(uint32_t address, size_t size) const;
+        void saveMemoryState(std::vector<uint8_t> &out) const;
+        [[nodiscard]] bool loadMemoryState(const std::vector<uint8_t> &in);
 
         [[nodiscard]] uint64_t cycles() const noexcept;
         [[nodiscard]] uint64_t instructions() const noexcept;

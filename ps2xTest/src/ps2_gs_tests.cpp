@@ -4,6 +4,8 @@
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/gs/gs_backend.h"
+#include "runtime/gs/gs_stream.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
@@ -16,6 +18,9 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <sstream>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -102,6 +107,181 @@ namespace
         }
 
         return pred();
+    }
+
+    // Logs every backend call, so two runs of the GS front end can be compared call for call.
+    class RecordingBackend final : public GSRasterBackend
+    {
+    public:
+        std::ostringstream log;
+        uint32_t triangleRuns = 0u;
+        uint32_t submits = 0u;
+
+        void Initialize(uint8_t *, uint32_t) override {}
+        void Reset() override { log << "reset\n"; }
+        void Submit(const GSPrimitiveBatch &b) override
+        {
+            ++submits;
+            const GSDrawState &st = b.state;
+            log << "draw prim=" << int(st.prim.type) << int(st.prim.iip) << int(st.prim.tme) << int(st.prim.abe)
+                << " fbp=" << st.context.frame.fbp << " test=" << st.context.test << " alpha=" << st.context.alpha
+                << " tbp=" << st.context.tex0.tbp0 << " tw=" << st.textureWidth << " fog=" << int(st.fogR);
+            for (uint32_t i = 0; i < b.vertexCount; ++i)
+            {
+                const GSVertex &v = b.vertices[i];
+                log << " (" << v.x << "," << v.y << "," << v.z << " " << int(v.r) << "," << int(v.g) << "," << int(v.b)
+                    << "," << int(v.a) << " " << v.s << "," << v.t << "," << v.q << " " << v.u << "," << v.v << " f" << int(v.fog) << ")";
+            }
+            log << "\n";
+        }
+        void SubmitTriangles(const GSDrawState &state, const GSVertex *vertices, uint32_t count) override
+        {
+            ++triangleRuns;
+            GSRasterBackend::SubmitTriangles(state, vertices, count);
+        }
+        void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &) override { log << "clut " << tex0.cbp << "\n"; }
+        void BeginTransfer(const GSTransferCommand &c) override { log << "transfer " << c.bitbltbuf.dbp << " " << c.direction << "\n"; }
+        void UploadImage(const uint8_t *data, uint32_t n) override
+        {
+            uint32_t h = 2166136261u;
+            for (uint32_t i = 0; i < n; ++i)
+                h = (h ^ data[i]) * 16777619u;
+            log << "upload " << n << " " << h << "\n";
+        }
+        void Flush() override { log << "flush\n"; }
+        void TextureFlush() override { log << "texflush\n"; }
+        void Sync(GSSyncReason r) override { log << "sync " << int(r) << "\n"; }
+        void LatchPoint(const GSPresentationRequest &r) override { log << "latch " << r.dispfb1 << "\n"; }
+        PresentationFrame Present(const GSPresentationRequest &r) override
+        {
+            log << "present " << r.dispfb1 << "\n";
+            return {};
+        }
+        bool ClearFramebuffer(const GSContext &c, uint32_t rgba) override
+        {
+            log << "clear " << c.frame.fbp << " " << rgba << "\n";
+            return false;
+        }
+        uint32_t ConsumeLocalToHostBytes(uint8_t *, uint32_t) override { return 0u; }
+        uint32_t ReadVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) const override { return 0u; }
+        void WriteVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override {}
+        void SnapshotVram(std::vector<uint8_t> &) const override {}
+        GSTransferSnapshot GetTransferSnapshot() const override { return {}; }
+    };
+
+    // One PACKED GIF tag per register, so a packet can mix any registers in any order.
+    struct GifBuilder
+    {
+        std::vector<std::pair<uint8_t, std::pair<uint64_t, uint64_t>>> items;
+        void ad(uint8_t reg, uint64_t value) { items.push_back({0x0Eu, {value, reg}}); }
+        void rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a) { items.push_back({0x01u, {r | (uint64_t(g) << 32), b | (uint64_t(a) << 32)}}); }
+        void st(float s, float t, float q)
+        {
+            uint32_t sb, tb, qb;
+            std::memcpy(&sb, &s, 4); std::memcpy(&tb, &t, 4); std::memcpy(&qb, &q, 4);
+            items.push_back({0x02u, {sb | (uint64_t(tb) << 32), qb}});
+        }
+        void xyz2(uint32_t x, uint32_t y, uint32_t z, bool adc = false) { items.push_back({0x05u, {x * 16u | (uint64_t(y * 16u) << 32), z | (uint64_t(adc) << 47)}}); }
+        void xyzf2(uint32_t x, uint32_t y, uint32_t z, uint8_t f) { items.push_back({0x04u, {x * 16u | (uint64_t(y * 16u) << 32), (uint64_t(z) << 4) | (uint64_t(f) << 36)}}); }
+        std::vector<uint8_t> packet() const
+        {
+            std::vector<uint8_t> out;
+            for (size_t i = 0; i < items.size(); ++i)
+            {
+                appendU64(out, makeGifTag(1u, 0u, 1u, i + 1u == items.size()));
+                appendU64(out, items[i].first);
+                appendU64(out, items[i].second.first);
+                appendU64(out, items[i].second.second);
+            }
+            return out;
+        }
+    };
+
+    // Drives one GS through a mixed sequence: triangle lists, strips with a culled vertex, fans, a sprite, state
+    // changes inside a packet, an image upload, direct register writes and a run longer than one batch.
+    // With `streamPath`, the backend is wrapped in a GSStreamRecorder that records everything to that file.
+    std::string recordGsSequence(bool runs, uint32_t &triangleRuns, uint32_t &submits, const char *streamPath = nullptr)
+    {
+        setenv("PS2X_GS_RUNS", runs ? "1" : "0", 1);
+        std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+        GS gs;
+        gs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
+        auto backend = std::make_unique<RecordingBackend>();
+        RecordingBackend *rec = backend.get();
+        if (streamPath)
+        {
+            GSStreamRecorder::Options options;
+            options.path = streamPath;
+            auto recorder = std::make_unique<GSStreamRecorder>(std::move(backend), options);
+            GSPresentationRequest request{};
+            request.dispfb1 = 7u;
+            recorder->LatchPoint(request); // recording starts at the first latch
+            rec->log.str("");
+            gs.setRasterBackend(std::move(recorder));
+        }
+        else
+            gs.setRasterBackend(std::move(backend));
+        unsetenv("PS2X_GS_RUNS");
+
+        GifBuilder a;
+        a.ad(GS_REG_FRAME_1, (1ull << 16) | (uint64_t(GS_PSM_CT32) << 24));
+        a.ad(GS_REG_TEST_1, 0x30000ull);
+        a.ad(GS_REG_PRIM, uint64_t(GS_PRIM_TRIANGLE) | (1u << 3));
+        for (uint32_t i = 0; i < 6; ++i)
+        {
+            a.rgba(uint8_t(i * 10), 20, 30, 0x80);
+            a.st(0.25f * i, 0.5f, 1.0f + i);
+            a.xyz2(i, i * 2u, 100u + i);
+        }
+        a.ad(GS_REG_TEST_1, 0x50000ull); // state change between two triangles of one packet
+        for (uint32_t i = 0; i < 3; ++i)
+            a.xyzf2(10u + i, 4u, 200u, uint8_t(i));
+        a.ad(GS_REG_PRIM, uint64_t(GS_PRIM_TRISTRIP));
+        for (uint32_t i = 0; i < 6; ++i)
+            a.xyz2(i, i & 1u, 7u, i == 3u); // vertex 3 completes no triangle
+        a.ad(GS_REG_PRIM, uint64_t(GS_PRIM_SPRITE));
+        a.xyz2(1u, 1u, 0u);
+        a.xyz2(8u, 8u, 0u);
+        a.ad(GS_REG_PRIM, uint64_t(GS_PRIM_TRIFAN));
+        for (uint32_t i = 0; i < 5; ++i)
+            a.xyz2(20u + i, 30u - i, 3u);
+        a.ad(GS_REG_FOGCOL, 0x112233ull);
+        a.xyz2(40u, 40u, 3u);
+        const std::vector<uint8_t> first = a.packet();
+        gs.processGIFPacket(first.data(), static_cast<uint32_t>(first.size()));
+
+        // An image upload between triangle packets.
+        std::vector<uint8_t> image;
+        appendU64(image, makeGifTag(4u, 0u, 1u, false));
+        appendU64(image, 0x0Eull);
+        appendGifAd(image, (64ull << 32) | (1ull << 48) | (uint64_t(GS_PSM_CT32) << 56), GS_REG_BITBLTBUF);
+        appendGifAd(image, 0ull, GS_REG_TRXPOS);
+        appendGifAd(image, 4ull | (4ull << 32), GS_REG_TRXREG);
+        appendGifAd(image, 0ull, GS_REG_TRXDIR);
+        appendU64(image, makeGifTag(4u, 2u, 0u, true));
+        appendU64(image, 0ull);
+        image.resize(image.size() + 64u, 0x5Au);
+        gs.processGIFPacket(image.data(), static_cast<uint32_t>(image.size()));
+
+        // Direct register writes draw too.
+        gs.writeRegister(GS_REG_PRIM, uint64_t(GS_PRIM_TRIANGLE));
+        gs.writeRegister(GS_REG_RGBAQ, 0x80402010ull);
+        gs.writeRegister(GS_REG_XYZ2, 16ull | (16ull << 16));
+        gs.writeRegister(GS_REG_XYZ2, 32ull | (16ull << 16));
+        gs.writeRegister(GS_REG_XYZ2, 16ull | (32ull << 16));
+
+        // More triangles than one run holds.
+        GifBuilder big;
+        big.ad(GS_REG_PRIM, uint64_t(GS_PRIM_TRISTRIP));
+        for (uint32_t i = 0; i < 1300; ++i)
+            big.xyz2(i % 200u, (i * 7u) % 100u, i);
+        const std::vector<uint8_t> second = big.packet();
+        gs.processGIFPacket(second.data(), static_cast<uint32_t>(second.size()));
+        gs.clearFramebufferContext(0u, 0x11223344u);
+
+        triangleRuns = rec->triangleRuns;
+        submits = rec->submits;
+        return rec->log.str();
     }
 
     void testGsSyncVCallback(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -732,6 +912,36 @@ void register_ps2_gs_tests()
             const uint32_t ctx1Pixel = readReferenceFramePSMCT32Pixel(vram, 150u, 1u, 0u, 1u);
             t.Equals(ctx1Pixel, kCtx1Sentinel,
                      "context-targeted clear should leave the other context framebuffer untouched");
+        });
+
+        tc.Run("triangle runs reach the backend as the same draws in the same order", [](TestCase &t)
+        {
+            uint32_t runsOff = 0u, submitsOff = 0u, runsOn = 0u, submitsOn = 0u;
+            const std::string off = recordGsSequence(false, runsOff, submitsOff);
+            const std::string on = recordGsSequence(true, runsOn, submitsOn);
+            t.IsTrue(submitsOff > 1300u, "the sequence should draw over 1300 primitives");
+            t.Equals(submitsOn, submitsOff, "the same number of primitives with and without runs");
+            t.IsTrue(on == off, "every backend call should match, in order");
+            t.Equals(runsOff, 0u, "PS2X_GS_RUNS=0 submits one primitive at a time");
+            t.IsTrue(runsOn >= 6u && runsOn < 20u, "runs should group the triangles (got " + std::to_string(runsOn) + ")");
+        });
+
+        tc.Run("a recorded GS stream replays as the same backend calls in the same order", [](TestCase &t)
+        {
+            const std::string path = (std::filesystem::temp_directory_path() / "ps2x_gs_stream_test.bin").string();
+            uint32_t runs = 0u, submits = 0u;
+            const std::string live = recordGsSequence(true, runs, submits, path.c_str());
+
+            RecordingBackend replayed;
+            std::vector<uint8_t> vram;
+            const GSStreamReplayStats stats = replayGsStream(path, replayed, vram, nullptr);
+            std::filesystem::remove(path);
+            t.IsTrue(stats.error.empty(), "replay error: " + stats.error);
+            t.IsFalse(stats.truncated, "the recording should end with its end marker");
+            t.Equals(stats.latches, uint64_t(1u), "one latch was recorded");
+            t.IsTrue(submits > 1300u && replayed.submits == submits, "the same primitives reach the replay backend");
+            t.Equals(replayed.triangleRuns, runs, "triangle runs replay as runs");
+            t.IsTrue(replayed.log.str() == "latch 7\n" + live, "every backend call should match, in order");
         });
 
         tc.Run("XYZ3 culls a triangle strip primitive without desynchronizing the vertex queue", [](TestCase &t)

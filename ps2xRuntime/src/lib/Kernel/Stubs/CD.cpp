@@ -1,3 +1,4 @@
+#include "runtime/ps2_movie.h"
 #include "Common.h"
 #include "CD.h"
 #include "MPEG.h"
@@ -519,11 +520,24 @@ namespace ps2_stubs
 
         std::time_t now = std::time(nullptr);
         std::tm localTm{};
+        if (ps2x::movie::deterministic())
+        {
+            // Deterministic runs: a fixed date advancing with the vblank count, no host time zone.
+            now = static_cast<std::time_t>(ps2x::movie::guestUnixTime());
 #ifdef _WIN32
-        localtime_s(&localTm, &now);
+            gmtime_s(&localTm, &now);
 #else
-        localtime_r(&now, &localTm);
+            gmtime_r(&now, &localTm);
 #endif
+        }
+        else
+        {
+#ifdef _WIN32
+            localtime_s(&localTm, &now);
+#else
+            localtime_r(&now, &localTm);
+#endif
+        }
 
         // sceCdCLOCK format (BCD fields).
         clockData[0] = 0;

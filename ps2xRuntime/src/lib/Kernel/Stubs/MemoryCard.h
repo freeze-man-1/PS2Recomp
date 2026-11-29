@@ -37,6 +37,10 @@ namespace ps2_stubs
     };
 
     MemoryCardDebugSnapshot getMemoryCardDebugSnapshot();
+    // A command waits for sceMcSync, or a file is open (save states wait for neither).
+    bool memoryCardBusy();
+    // Save state loads: closes open files and forgets a command in progress.
+    void memoryCardAbandon();
     void sceMcChangeThreadPriority(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void sceMcChdir(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void sceMcClose(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);

@@ -58,6 +58,19 @@ namespace
         return leaf.string();
     }
 
+    // Handlers bound straight into the guest function table must return to $ra the way the
+    // recompiler's generated stub wrappers do (`ctx->pc = $ra; handler(...)`). Raw runtime
+    // handlers mostly leave ctx->pc untouched, which is fine behind those wrappers but not
+    // here: when dispatchGuestBranch() takes an EE checkpoint just before the call, the
+    // scheduler resumes the thread by calling whatever sits at ctx->pc, and a handler that
+    // never moves pc is re-entered forever.
+    template <PS2Runtime::RecompiledFunction Handler>
+    void returnToCallerThen(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        ctx->pc = getRegU32(ctx, 31);
+        Handler(rdram, ctx, runtime);
+    }
+
     std::optional<PS2Runtime::RecompiledFunction> resolveHandlerByName(std::string_view handlerName)
     {
         const std::string_view resolvedSyscall = ps2_runtime_calls::resolveSyscallName(handlerName);
@@ -66,7 +79,7 @@ namespace
 #define PS2_RESOLVE_SYSCALL(name)                   \
     if (resolvedSyscall == std::string_view{#name}) \
     {                                               \
-        return &ps2_syscalls::name;                 \
+        return &returnToCallerThen<&ps2_syscalls::name>; \
     }
             PS2_SYSCALL_LIST(PS2_RESOLVE_SYSCALL)
 #undef PS2_RESOLVE_SYSCALL
@@ -78,7 +91,7 @@ namespace
 #define PS2_RESOLVE_STUB(name)                   \
     if (resolvedStub == std::string_view{#name}) \
     {                                            \
-        return &ps2_stubs::name;                 \
+        return &returnToCallerThen<&ps2_stubs::name>; \
     }
             PS2_STUB_LIST(PS2_RESOLVE_STUB)
 #undef PS2_RESOLVE_STUB

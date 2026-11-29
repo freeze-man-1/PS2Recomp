@@ -333,6 +333,7 @@ public:
 
     bool isPath3Masked() const { return m_path3Masked; }
     void flushMaskedPath3Packets(bool drainImmediately = true);
+    void releaseMaskedPath3(uint32_t windowQwc, bool drainImmediately);
 
     void submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool drainImmediately = true, bool path2DirectHl = false);
     void processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount);
@@ -343,6 +344,14 @@ public:
     void processVIF0Data(const uint8_t *data, uint32_t sizeBytes);
     void processVIF1Data(uint32_t srcPhysAddr, uint32_t sizeBytes);
     void processVIF1Data(const uint8_t *data, uint32_t sizeBytes);
+    // A VIF1 DMA chain as the pieces of game memory it reads, in order (no copy). Parsed exactly like
+    // processVIF1Data() on the same bytes joined together.
+    struct VifSegment
+    {
+        const uint8_t *data = nullptr;
+        uint32_t size = 0u;
+    };
+    void processVIF1Segments(const VifSegment *segments, size_t count);
     void processPendingTransfers();
     std::vector<uint32_t> consumeCompletedDmacCauses();
 
@@ -369,6 +378,7 @@ public:
     // IOP RAM (2MB)
     uint8_t *iop_ram;
 
+    friend struct PS2SaveStateAccess; // ps2_savestate.cpp
     bool m_seenGifCopy;
     std::atomic<uint64_t> m_dmaStartCount{0};
     std::atomic<uint64_t> m_gifCopyCount{0};
@@ -409,7 +419,7 @@ public:
     bool m_path3Masked = false;
     uint32_t m_vif1PendingPath2ImageQwc = 0u;
     bool m_vif1PendingPath2DirectHl = false;
-    std::vector<std::vector<uint8_t>> m_path3MaskedFifo;
+    std::vector<uint8_t> m_path3MaskedFifo;
 
     struct PendingTransfer
     {
@@ -417,6 +427,7 @@ public:
         uint32_t srcAddr = 0;
         uint32_t qwc = 0;
         std::vector<uint8_t> chainData;
+        std::vector<VifSegment> vifSegments; // VIF1 chains: read in place (PS2X_VIF_GATHER=1: copy into chainData)
     };
     std::vector<PendingTransfer> m_pendingGifTransfers;
     std::vector<PendingTransfer> m_pendingVif0Transfers;
@@ -449,6 +460,12 @@ public:
     };
 
     std::array<EeTimer, 4> m_eeTimers{};
+    // Cycles not yet applied to the timers: they are applied in one go once an interrupt could be due
+    // (m_eeTimerDeadline, exact) or before a timer register is read or written. Same result as every step.
+    uint64_t m_eeTimerPending = 0u;
+    uint64_t m_eeTimerDeadline = 0u;
+    uint32_t applyEeTimers(uint64_t eeCycles) noexcept;
+    void flushEeTimers() noexcept;
     bool tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr);
     void completeDmacChannel(uint32_t channelBase, uint32_t cause);
     void queueCompletedDmacCause(uint32_t cause);

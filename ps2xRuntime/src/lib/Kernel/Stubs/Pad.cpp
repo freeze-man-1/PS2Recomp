@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <atomic>
 #include "Common.h"
 #include "Pad.h"
 
@@ -86,7 +88,7 @@ namespace ps2_stubs
         {
             for (int i = 0; i < 4; ++i)
             {
-                if (IsGamepadAvailable(i))
+                if (ps2x::host::gamepadAvailable(i))
                 {
                     return i;
                 }
@@ -96,7 +98,7 @@ namespace ps2_stubs
 
         void applyGamepadState(PadInputState &state)
         {
-            if (!IsWindowReady())
+            if (!ps2x::host::windowReady())
             {
                 return;
             }
@@ -111,36 +113,36 @@ namespace ps2_stubs
             // D-Pad -> LEFT_FACE_*, Cross/Circle/Square/Triangle -> RIGHT_FACE_*
             // L1/R1 -> TRIGGER_1, L2/R2 -> TRIGGER_2, L3/R3 -> THUMB
             // Select/Start -> MIDDLE_LEFT/MIDDLE_RIGHT
-            state.lx = axisToByte(GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_LEFT_X));
-            state.ly = axisToByte(GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_LEFT_Y));
-            state.rx = axisToByte(GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_RIGHT_X));
-            state.ry = axisToByte(GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_RIGHT_Y));
+            state.lx = axisToByte(ps2x::host::gamepadAxis(gamepad, ps2x::host::PadAxis::LeftX));
+            state.ly = axisToByte(ps2x::host::gamepadAxis(gamepad, ps2x::host::PadAxis::LeftY));
+            state.rx = axisToByte(ps2x::host::gamepadAxis(gamepad, ps2x::host::PadAxis::RightX));
+            state.ry = axisToByte(ps2x::host::gamepadAxis(gamepad, ps2x::host::PadAxis::RightY));
 
-            setButton(state, kPadBtnUp, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_FACE_UP));
-            setButton(state, kPadBtnDown, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_FACE_DOWN));
-            setButton(state, kPadBtnLeft, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_FACE_LEFT));
-            setButton(state, kPadBtnRight, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_FACE_RIGHT));
+            setButton(state, kPadBtnUp, ps2x::host::gamepadButtonDown(gamepad, ps2x::host::PadButton::DpadUp));
+            setButton(state, kPadBtnDown, ps2x::host::gamepadButtonDown(gamepad, ps2x::host::PadButton::DpadDown));
+            setButton(state, kPadBtnLeft, ps2x::host::gamepadButtonDown(gamepad, ps2x::host::PadButton::DpadLeft));
+            setButton(state, kPadBtnRight, ps2x::host::gamepadButtonDown(gamepad, ps2x::host::PadButton::DpadRight));
 
-            setButton(state, kPadBtnCross, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_FACE_DOWN));
-            setButton(state, kPadBtnCircle, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT));
-            setButton(state, kPadBtnSquare, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_FACE_LEFT));
-            setButton(state, kPadBtnTriangle, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_FACE_UP));
+            setButton(state, kPadBtnCross, ps2x::host::gamepadButtonDown(gamepad, ps2x::host::PadButton::South));
+            setButton(state, kPadBtnCircle, ps2x::host::gamepadButtonDown(gamepad, ps2x::host::PadButton::East));
+            setButton(state, kPadBtnSquare, ps2x::host::gamepadButtonDown(gamepad, ps2x::host::PadButton::West));
+            setButton(state, kPadBtnTriangle, ps2x::host::gamepadButtonDown(gamepad, ps2x::host::PadButton::North));
 
-            setButton(state, kPadBtnL1, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_1));
-            setButton(state, kPadBtnR1, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_1));
-            setButton(state, kPadBtnL2, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_2));
-            setButton(state, kPadBtnR2, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_2));
+            setButton(state, kPadBtnL1, ps2x::host::gamepadButtonDown(gamepad, ps2x::host::PadButton::L1));
+            setButton(state, kPadBtnR1, ps2x::host::gamepadButtonDown(gamepad, ps2x::host::PadButton::R1));
+            setButton(state, kPadBtnL2, ps2x::host::gamepadButtonDown(gamepad, ps2x::host::PadButton::L2));
+            setButton(state, kPadBtnR2, ps2x::host::gamepadButtonDown(gamepad, ps2x::host::PadButton::R2));
 
-            setButton(state, kPadBtnL3, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_THUMB));
-            setButton(state, kPadBtnR3, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_THUMB));
+            setButton(state, kPadBtnL3, ps2x::host::gamepadButtonDown(gamepad, ps2x::host::PadButton::L3));
+            setButton(state, kPadBtnR3, ps2x::host::gamepadButtonDown(gamepad, ps2x::host::PadButton::R3));
 
-            setButton(state, kPadBtnSelect, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_MIDDLE_LEFT));
-            setButton(state, kPadBtnStart, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_MIDDLE_RIGHT));
+            setButton(state, kPadBtnSelect, ps2x::host::gamepadButtonDown(gamepad, ps2x::host::PadButton::Select));
+            setButton(state, kPadBtnStart, ps2x::host::gamepadButtonDown(gamepad, ps2x::host::PadButton::Start));
         }
 
         void applyKeyboardState(PadInputState &state, bool allowAnalog)
         {
-            if (!IsWindowReady())
+            if (!ps2x::host::windowReady())
             {
                 return;
             }
@@ -149,25 +151,25 @@ namespace ps2_stubs
             // D-Pad: arrows, Square/Cross/Circle/Triangle: Z/X/C/V
             // L1/R1: Q/E, L2/R2: 1/3, Start/Select: Enter/RightShift
             // L3/R3: LeftCtrl/RightCtrl, Analog left: WASD
-            setButton(state, kPadBtnUp, IsKeyDown(KEY_UP));
-            setButton(state, kPadBtnDown, IsKeyDown(KEY_DOWN));
-            setButton(state, kPadBtnLeft, IsKeyDown(KEY_LEFT));
-            setButton(state, kPadBtnRight, IsKeyDown(KEY_RIGHT));
+            setButton(state, kPadBtnUp, ps2x::host::keyDown(ps2x::host::Key::Up));
+            setButton(state, kPadBtnDown, ps2x::host::keyDown(ps2x::host::Key::Down));
+            setButton(state, kPadBtnLeft, ps2x::host::keyDown(ps2x::host::Key::Left));
+            setButton(state, kPadBtnRight, ps2x::host::keyDown(ps2x::host::Key::Right));
 
-            setButton(state, kPadBtnSquare, IsKeyDown(KEY_Z));
-            setButton(state, kPadBtnCross, IsKeyDown(KEY_X));
-            setButton(state, kPadBtnCircle, IsKeyDown(KEY_C));
-            setButton(state, kPadBtnTriangle, IsKeyDown(KEY_V));
+            setButton(state, kPadBtnSquare, ps2x::host::keyDown(ps2x::host::Key::Z));
+            setButton(state, kPadBtnCross, ps2x::host::keyDown(ps2x::host::Key::X));
+            setButton(state, kPadBtnCircle, ps2x::host::keyDown(ps2x::host::Key::C));
+            setButton(state, kPadBtnTriangle, ps2x::host::keyDown(ps2x::host::Key::V));
 
-            setButton(state, kPadBtnL1, IsKeyDown(KEY_Q));
-            setButton(state, kPadBtnR1, IsKeyDown(KEY_E));
-            setButton(state, kPadBtnL2, IsKeyDown(KEY_ONE));
-            setButton(state, kPadBtnR2, IsKeyDown(KEY_THREE));
+            setButton(state, kPadBtnL1, ps2x::host::keyDown(ps2x::host::Key::Q));
+            setButton(state, kPadBtnR1, ps2x::host::keyDown(ps2x::host::Key::E));
+            setButton(state, kPadBtnL2, ps2x::host::keyDown(ps2x::host::Key::One));
+            setButton(state, kPadBtnR2, ps2x::host::keyDown(ps2x::host::Key::Three));
 
-            setButton(state, kPadBtnStart, IsKeyDown(KEY_ENTER));
-            setButton(state, kPadBtnSelect, IsKeyDown(KEY_RIGHT_SHIFT));
-            setButton(state, kPadBtnL3, IsKeyDown(KEY_LEFT_CONTROL));
-            setButton(state, kPadBtnR3, IsKeyDown(KEY_RIGHT_CONTROL));
+            setButton(state, kPadBtnStart, ps2x::host::keyDown(ps2x::host::Key::Enter));
+            setButton(state, kPadBtnSelect, ps2x::host::keyDown(ps2x::host::Key::RightShift));
+            setButton(state, kPadBtnL3, ps2x::host::keyDown(ps2x::host::Key::LeftControl));
+            setButton(state, kPadBtnR3, ps2x::host::keyDown(ps2x::host::Key::RightControl));
 
             if (!allowAnalog)
             {
@@ -176,13 +178,13 @@ namespace ps2_stubs
 
             float ax = 0.0f;
             float ay = 0.0f;
-            if (IsKeyDown(KEY_D))
+            if (ps2x::host::keyDown(ps2x::host::Key::D))
                 ax += 1.0f;
-            if (IsKeyDown(KEY_A))
+            if (ps2x::host::keyDown(ps2x::host::Key::A))
                 ax -= 1.0f;
-            if (IsKeyDown(KEY_S))
+            if (ps2x::host::keyDown(ps2x::host::Key::S))
                 ay += 1.0f;
-            if (IsKeyDown(KEY_W))
+            if (ps2x::host::keyDown(ps2x::host::Key::W))
                 ay -= 1.0f;
 
             if (ax != 0.0f || ay != 0.0f)
@@ -643,14 +645,26 @@ namespace ps2_stubs
             return;
         }
 
+        {
+            // One-shot diagnostics (always on): does the guest poll the pad, and does it see input?
+            static std::atomic<uint64_t> s_reads{0};
+            static std::atomic<bool> s_loggedFirst{false}, s_loggedPress{false};
+            const uint64_t n = ++s_reads;
+            if (!s_loggedFirst.exchange(true))
+                std::fprintf(stderr, "[pad] first scePadRead port=%d slot=%d\n", port, slot);
+            if ((data[2] != 0xFFu || data[3] != 0xFFu) && !s_loggedPress.exchange(true))
+                std::fprintf(stderr, "[pad] first input seen by guest after %llu reads: data2=0x%02x data3=0x%02x\n",
+                             static_cast<unsigned long long>(n), data[2], data[3]);
+        }
+
         PS2_IF_AGRESSIVE_LOGS({
             if (g_padReadLogCount < 48)
             {
                 const int gamepad = findFirstGamepad();
                 const bool gamepadStartPressed =
-                    (gamepad >= 0) && IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_MIDDLE_RIGHT);
+                    (gamepad >= 0) && ps2x::host::gamepadButtonDown(gamepad, ps2x::host::PadButton::Start);
                 const bool startPressed = (data[2] != 0xFFu || data[3] != 0xFFu ||
-                                           IsKeyDown(KEY_ENTER) || gamepadStartPressed);
+                                           ps2x::host::keyDown(ps2x::host::Key::Enter) || gamepadStartPressed);
                 if (startPressed)
                 {
                     const uint32_t guestButtons =
@@ -658,7 +672,7 @@ namespace ps2_stubs
                         static_cast<uint32_t>(static_cast<uint8_t>(data[3] ^ 0xFFu));
                     std::printf("[padread] port=%d slot=%d data2=0x%02x data3=0x%02x guestButtons=0x%04x enter=%d gamepadStart=%d\n",
                                 port, slot, data[2], data[3], guestButtons,
-                                IsKeyDown(KEY_ENTER) ? 1 : 0, gamepadStartPressed ? 1 : 0);
+                                ps2x::host::keyDown(ps2x::host::Key::Enter) ? 1 : 0, gamepadStartPressed ? 1 : 0);
                     ++g_padReadLogCount;
                 }
             }
@@ -859,5 +873,35 @@ namespace ps2_stubs
         std::lock_guard<std::mutex> lock(g_padOverrideMutex);
         g_padOverrideEnabled = false;
         g_padOverrideState = PadInputState{};
+    }
+
+    void readLivePadInput(PS2Runtime *runtime, uint16_t &buttons, uint8_t &lx, uint8_t &ly, uint8_t &rx, uint8_t &ry)
+    {
+        bool analog = false;
+        {
+            std::lock_guard<std::mutex> lock(g_padStateMutex);
+            if (const PadPortState *port = lookupPadPortStateLocked(0, 0))
+                analog = port->analogMode;
+        }
+        PadInputState state;
+        uint8_t backendData[32]{};
+        if (runtime && runtime->padBackend().readLiveState(0, 0, backendData, sizeof(backendData)))
+        {
+            state.buttons = static_cast<uint16_t>(backendData[2] | (backendData[3] << 8));
+            state.rx = backendData[4];
+            state.ry = backendData[5];
+            state.lx = backendData[6];
+            state.ly = backendData[7];
+        }
+        else
+        {
+            applyGamepadState(state);
+            applyKeyboardState(state, analog);
+        }
+        buttons = state.buttons;
+        lx = state.lx;
+        ly = state.ly;
+        rx = state.rx;
+        ry = state.ry;
     }
 }

@@ -210,6 +210,38 @@ void register_ps2_float_semantics_tests()
             t.Equals(laneBits(flushed, 3), bitsOf(0.5f), "lane 3: 1 * 0.5 should be 0.5");
         });
 
+        tc.Run("CVT.W.S truncates and saturates", [](TestCase &t)
+        {
+            t.Equals(FPU_CVT_W_S(1.75f), 1, "1.75 truncates to 1");
+            t.Equals(FPU_CVT_W_S(-1.75f), -1, "-1.75 truncates to -1");
+            t.Equals(FPU_CVT_W_S(floatOf(kPlusMax)), INT32_MAX, "+max saturates");
+            t.Equals(FPU_CVT_W_S(floatOf(kMinusMax)), INT32_MIN, "-max saturates");
+            t.IsTrue(FPU_C_OLT_S(1.0f, floatOf(kPlusMax)), "1 < +max");
+            t.IsTrue(FPU_C_OLT_S(floatOf(kMinusMax), 1.0f), "-max < 1");
+            t.IsTrue(FPU_C_EQ_S(floatOf(kPlusMax), floatOf(kPlusMax)), "+max == +max");
+        });
+
+        tc.Run("packed permutations move the R5900's elements", [](TestCase &t)
+        {
+            auto words = [](__m128i v, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+            {
+                uint32_t w[4];
+                std::memcpy(w, &v, sizeof(w));
+                return w[0] == a && w[1] == b && w[2] == c && w[3] == d;
+            };
+            const __m128i w = _mm_setr_epi32(0, 1, 2, 3);
+            const __m128i h = _mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7);
+            const __m128i g = _mm_setr_epi16(8, 9, 10, 11, 12, 13, 14, 15);
+            t.IsTrue(words(PS2_PEXEW(w), 2, 1, 0, 3), "PEXEW swaps words 0 and 2");
+            t.IsTrue(words(PS2_PEXCW(w), 0, 2, 1, 3), "PEXCW swaps words 1 and 2");
+            t.IsTrue(words(PS2_PROT3W(w), 1, 2, 0, 3), "PROT3W rotates words 0 to 2");
+            t.IsTrue(words(PS2_PEXEH(h), 0x00010002, 0x00030000, 0x00050006, 0x00070004), "PEXEH swaps halfwords 0 and 2 of each half");
+            t.IsTrue(words(PS2_PEXCH(h), 0x00020000, 0x00030001, 0x00060004, 0x00070005), "PEXCH swaps halfwords 1 and 2 of each half");
+            t.IsTrue(words(PS2_PREVH(h), 0x00020003, 0x00000001, 0x00060007, 0x00040005), "PREVH reverses each half");
+            t.IsTrue(words(PS2_PINTH(g, h), 0x000c0000, 0x000d0001, 0x000e0002, 0x000f0003), "PINTH pairs rt low with rs high");
+            t.IsTrue(words(PS2_PINTEH(g, h), 0x00080000, 0x000a0002, 0x000c0004, 0x000e0006), "PINTEH pairs even halfwords");
+        });
+
         tc.Run("DIV.S and RSQRT.S translate to the PS2 semantics helpers", [](TestCase &t)
         {
             CodeGenerator gen({}, {});
@@ -223,6 +255,10 @@ void register_ps2_float_semantics_tests()
             const std::string rsqrt = gen.translateInstruction(makeCop1S(COP1_S_RSQRT, 2, 3, 4));
             t.IsTrue(rsqrt.find("ctx->f[2] = FPU_RSQRT_S(ctx->f[3], ctx->f[4])") != std::string::npos,
                      "RSQRT.S should compute fs / sqrt(ft) but got: " + rsqrt);
+
+            const std::string sqrt = gen.translateInstruction(makeCop1S(COP1_S_SQRT, 2, 0, 4));
+            t.IsTrue(sqrt.find("ctx->f[2] = FPU_SQRT_S(ctx->f[4])") != std::string::npos,
+                     "SQRT.S should take its operand from ft but got: " + sqrt);
         });
     });
 }

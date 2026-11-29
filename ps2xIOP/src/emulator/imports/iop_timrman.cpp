@@ -4,6 +4,8 @@
 #include "../services/iop_rpc.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <array>
 #include <limits>
 
@@ -447,6 +449,9 @@ namespace ps2x::iop::detail
                                                                                   callback.gp,
                                                                                   100000u)
                                         : 0u;
+            static uint32_t fired = 0;
+            if (std::getenv("PS2X_IOP_TRACE") && (++fired <= 5u || fired % 300u == 0u))
+                std::fprintf(stderr, "[IOP:timer] fired #%u handler=%x result=%x\n", fired, callback.function, result);
             if (!timer.running)
                 continue;
             if (result == 0u)

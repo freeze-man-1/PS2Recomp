@@ -1,6 +1,9 @@
 // Based on Blackline Interactive implementation
+#include "vu/ps2_vu1_native.h"
 #include "runtime/ps2_memory.h"
+#include <algorithm>
 #include <cstring>
+#include <vector>
 
 enum VIFCmd : uint8_t
 {
@@ -78,6 +81,104 @@ namespace
         }
 
         return 0u;
+    }
+
+    // UNPACK without masking or row addition; the result equals the general loop in processVIF1Data.
+    // Fields a format does not carry keep what is in VU memory, as there. One loop per format, chosen once per command.
+    template <uint32_t C, uint32_t VL, bool ZX>
+    inline __m128i unpackLoad(const uint8_t *src)
+    {
+        // Exact-width loads straight into a register (a copy through memory stalls the following wide load).
+        auto load32 = [](const uint8_t *p) { uint32_t v; std::memcpy(&v, p, 4u); return v; };
+        auto load16 = [](const uint8_t *p) { uint16_t v; std::memcpy(&v, p, 2u); return static_cast<uint32_t>(v); };
+        if constexpr (VL == 0u)
+        {
+            if constexpr (C == 1u)
+                return _mm_set1_epi32(static_cast<int>(load32(src)));
+            else if constexpr (C == 2u)
+                return _mm_loadl_epi64(reinterpret_cast<const __m128i *>(src));
+            else if constexpr (C == 3u)
+                return _mm_insert_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(src)), static_cast<int>(load32(src + 8)), 2);
+            else
+                return _mm_loadu_si128(reinterpret_cast<const __m128i *>(src));
+        }
+        else
+        {
+            uint64_t raw;
+            if constexpr (VL == 1u)
+                raw = C == 1u ? load16(src) : C == 2u ? load32(src) : C == 3u ? (load32(src) | static_cast<uint64_t>(load16(src + 4)) << 32) : [&] { uint64_t v; std::memcpy(&v, src, 8u); return v; }();
+            else
+                raw = C == 1u ? src[0] : C == 2u ? load16(src) : C == 3u ? (load16(src) | static_cast<uint32_t>(src[2]) << 16) : load32(src);
+            const __m128i r = _mm_cvtsi64_si128(static_cast<long long>(raw));
+            __m128i v;
+            if constexpr (VL == 1u)
+                v = ZX ? _mm_cvtepu16_epi32(r) : _mm_cvtepi16_epi32(r);
+            else
+                v = ZX ? _mm_cvtepu8_epi32(r) : _mm_cvtepi8_epi32(r);
+            if constexpr (C == 1u)
+                v = _mm_shuffle_epi32(v, 0);
+            return v;
+        }
+    }
+
+    template <uint32_t C, uint32_t VL, bool ZX>
+    void unpackRun(uint8_t *vu, const uint8_t *src, uint32_t addr, uint32_t count, uint32_t cl, uint32_t wl)
+    {
+        constexpr uint32_t bytes = C * (4u >> VL);
+        const uint32_t skip = cl - wl;
+        uint32_t inCycle = 0u;
+        for (uint32_t i = 0u; i < count; ++i, src += bytes)
+        {
+            __m128i *dst = reinterpret_cast<__m128i *>(vu + (addr & 0x3FFu) * 16u);
+            const __m128i v = unpackLoad<C, VL, ZX>(src);
+            if constexpr (C == 1u || C == 4u)
+                _mm_storeu_si128(dst, v);
+            else // lanes the format does not carry keep VU memory
+                _mm_storeu_si128(dst, _mm_blend_epi32(_mm_loadu_si128(dst), v, C == 2u ? 0x3 : 0x7));
+            ++addr;
+            if (++inCycle == wl)
+            {
+                inCycle = 0u;
+                addr += skip;
+            }
+        }
+    }
+
+    template <uint32_t C, uint32_t VL>
+    void unpackRunZ(uint8_t *vu, const uint8_t *src, uint32_t addr, uint32_t count, uint32_t cl, uint32_t wl, bool zeroExtend)
+    {
+        if (VL != 0u && zeroExtend)
+            unpackRun<C, VL, true>(vu, src, addr, count, cl, wl);
+        else
+            unpackRun<C, VL, false>(vu, src, addr, count, cl, wl);
+    }
+
+    template <uint32_t VL>
+    void unpackRunC(uint8_t *vu, const uint8_t *src, uint32_t addr, uint32_t count, uint32_t cl, uint32_t wl, uint32_t components, bool zeroExtend)
+    {
+        switch (components)
+        {
+        case 1u: unpackRunZ<1u, VL>(vu, src, addr, count, cl, wl, zeroExtend); break;
+        case 2u: unpackRunZ<2u, VL>(vu, src, addr, count, cl, wl, zeroExtend); break;
+        case 3u: unpackRunZ<3u, VL>(vu, src, addr, count, cl, wl, zeroExtend); break;
+        default: unpackRunZ<4u, VL>(vu, src, addr, count, cl, wl, zeroExtend); break;
+        }
+    }
+
+    // False: not handled here (V4-5, packed colours).
+    bool unpackPlain(uint8_t *vu, const uint8_t *src, uint32_t addr, uint32_t count, uint32_t cl, uint32_t wl,
+                     uint32_t vn, uint32_t vl, bool zeroExtend)
+    {
+        const uint32_t components = vn + 1u;
+        if (vl == 0u)
+            unpackRunC<0u>(vu, src, addr, count, cl, wl, components, zeroExtend);
+        else if (vl == 1u)
+            unpackRunC<1u>(vu, src, addr, count, cl, wl, components, zeroExtend);
+        else if (vl == 2u)
+            unpackRunC<2u>(vu, src, addr, count, cl, wl, components, zeroExtend);
+        else
+            return false;
+        return true;
     }
 }
 
@@ -295,8 +396,81 @@ void PS2Memory::processVIF1Data(uint32_t srcPhys, uint32_t sizeBytes)
     processVIF1Data(m_rdram + srcPhys, sizeBytes);
 }
 
+namespace
+{
+    // The bytes of a VIF1 transfer as pieces of memory, read as if they were joined. Commands whose data lies in one
+    // piece are read in place; the rare one that spans two is gathered into a scratch buffer.
+    class VifSource
+    {
+    public:
+        VifSource(const PS2Memory::VifSegment *segments, size_t count) : m_segments(segments), m_count(count)
+        {
+            for (size_t i = 0; i < count; ++i)
+                m_total += segments[i].size;
+        }
+        uint32_t size() const { return m_total; }
+        void read(uint32_t pos, void *dst, uint32_t n)
+        {
+            auto *out = static_cast<uint8_t *>(dst);
+            while (n != 0u)
+            {
+                seek(pos);
+                const PS2Memory::VifSegment &seg = m_segments[m_index];
+                const uint32_t take = std::min(n, seg.size - (pos - m_start));
+                std::memcpy(out, seg.data + (pos - m_start), take);
+                out += take;
+                pos += take;
+                n -= take;
+            }
+        }
+        const uint8_t *span(uint32_t pos, uint32_t n)
+        {
+            if (n == 0u || pos >= m_total)
+                return m_scratch.data();
+            seek(pos);
+            const PS2Memory::VifSegment &seg = m_segments[m_index];
+            if (pos + n <= m_start + seg.size)
+                return seg.data + (pos - m_start);
+            if (m_scratch.size() < n)
+                m_scratch.resize(n);
+            read(pos, m_scratch.data(), n);
+            return m_scratch.data();
+        }
+
+    private:
+        void seek(uint32_t pos)
+        {
+            if (pos < m_start)
+            {
+                m_index = 0u;
+                m_start = 0u;
+            }
+            while (m_index + 1u < m_count && pos >= m_start + m_segments[m_index].size)
+            {
+                m_start += m_segments[m_index].size;
+                ++m_index;
+            }
+        }
+
+        const PS2Memory::VifSegment *m_segments;
+        size_t m_count;
+        uint32_t m_total = 0u;
+        size_t m_index = 0u;
+        uint32_t m_start = 0u;
+        std::vector<uint8_t> m_scratch = std::vector<uint8_t>(16u);
+    };
+}
+
 void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 {
+    const VifSegment one{data, sizeBytes};
+    processVIF1Segments(&one, 1u);
+}
+
+void PS2Memory::processVIF1Segments(const VifSegment *segments, size_t count)
+{
+    VifSource src(segments, count);
+    const uint32_t sizeBytes = src.size();
     if (sizeBytes == 0u)
         return;
 
@@ -319,7 +493,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 ((m_vif1PendingPath2ImageQwc == chunkQw) ? (1ull << 15) : 0ull) |
                 (static_cast<uint64_t>(kGifFmtImage) << 58);
             std::memcpy(imagePacket.data(), &imageTag, sizeof(imageTag));
-            std::memcpy(imagePacket.data() + 16u, data + pos, static_cast<size_t>(chunkQw) * 16u);
+            src.read(pos, imagePacket.data() + 16u, chunkQw * 16u);
             submitGifPacket(GifPathId::Path2, imagePacket.data(), static_cast<uint32_t>(imagePacket.size()), true, m_vif1PendingPath2DirectHl);
 
             pos += chunkQw * 16u;
@@ -332,7 +506,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         }
 
         uint32_t cmd;
-        memcpy(&cmd, data + pos, 4);
+        src.read(pos, &cmd, 4u);
         pos += 4;
 
         uint8_t opcode = (cmd >> 24) & 0x7F;
@@ -387,7 +561,30 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             const bool wasMasked = m_path3Masked;
             m_path3Masked = (imm & 0x8000u) != 0u;
             if (wasMasked && !m_path3Masked)
-                flushMaskedPath3Packets();
+            {
+                // Look ahead: NOP and FLUSH/FLUSHE until the next MSKPATH3 is a window for part of the queue.
+                uint32_t next = pos;
+                while (next + 4u <= sizeBytes)
+                {
+                    uint32_t word = 0u;
+                    src.read(next, &word, 4u);
+                    const uint8_t code = static_cast<uint8_t>((word >> 24) & 0x7Fu);
+                    if (code == VIF_MSKPATH3 && (word & 0x8000u) != 0u)
+                    {
+                        // A window this short only lets the packet that is waiting start.
+                        releaseMaskedPath3((next - pos) / 16u, true);
+                        break;
+                    }
+                    if (code != VIF_NOP && code != VIF_FLUSHE && code != VIF_FLUSH)
+                    {
+                        flushMaskedPath3Packets();
+                        break;
+                    }
+                    next += 4u;
+                }
+                if (next + 4u > sizeBytes)
+                    flushMaskedPath3Packets();
+            }
             continue;
         }
         else if (opcode == VIF_MARK)
@@ -443,7 +640,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             if (pos + 4 > sizeBytes)
                 break;
             uint32_t maskValue = 0;
-            std::memcpy(&maskValue, data + pos, sizeof(maskValue));
+            src.read(pos, &maskValue, sizeof(maskValue));
             vif1_regs.mask = maskValue;
             pos += 4;
             continue;
@@ -452,7 +649,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         {
             if (pos + 16 > sizeBytes)
                 break;
-            std::memcpy(vif1_regs.row, data + pos, 16);
+            src.read(pos, vif1_regs.row, 16u);
             pos += 16;
             continue;
         }
@@ -460,7 +657,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         {
             if (pos + 16 > sizeBytes)
                 break;
-            std::memcpy(vif1_regs.col, data + pos, 16);
+            src.read(pos, vif1_regs.col, 16u);
             pos += 16;
             continue;
         }
@@ -476,7 +673,10 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                     copyBytes = PS2_VU1_CODE_SIZE - destAddr;
                 if (pos + copyBytes <= sizeBytes)
                 {
-                    std::memcpy(m_vu1Code + destAddr, data + pos, copyBytes);
+                    const uint8_t *mpg = src.span(pos, copyBytes);
+                    if (ps2x::vu1::logEnabled())
+                        ps2x::vu1::logUpload(destAddr, mpg, copyBytes);
+                    std::memcpy(m_vu1Code + destAddr, mpg, copyBytes);
                     markVU1CodeModified();
                 }
             }
@@ -498,9 +698,10 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             if (qwCount > 0)
             {
                 const bool directHl = (opcode == VIF_DIRECTHL);
-                submitGifPacket(GifPathId::Path2, data + pos, qwCount * 16, true, directHl);
+                const uint8_t *direct = src.span(pos, qwCount * 16u);
+                submitGifPacket(GifPathId::Path2, direct, qwCount * 16, true, directHl);
 
-                const uint32_t pendingImageQw = pendingGifImageQwc(data + pos, qwCount * 16u);
+                const uint32_t pendingImageQw = pendingGifImageQwc(direct, qwCount * 16u);
                 if (pendingImageQw != 0u)
                 {
                     m_vif1PendingPath2ImageQwc = pendingImageQw;
@@ -574,8 +775,14 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
             if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
             {
-                const uint8_t *srcBase = data + pos;
+                const uint8_t *srcBase = src.span(pos, totalBytes);
                 uint32_t srcIndex = 0u;
+                // The usual case: no mask, no row addition, every write has its source vector.
+                if (!maskEnable && (vif1_regs.mode == 0u || vif1_regs.mode == 3u) && cl >= wl && unpackPlain(m_vu1Data, srcBase, vuAddr, writeVectorCount, cl, wl, vn, vl, zeroExtend))
+                {
+                    pos += totalBytes;
+                    continue;
+                }
                 for (uint32_t writeIndex = 0; writeIndex < writeVectorCount; ++writeIndex)
                 {
                     const uint32_t cyclePos = writeIndex % wl;
@@ -700,10 +907,10 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                         // V4-5: packed color-like format in a single 16-bit value.
                         uint16_t packed = 0;
                         std::memcpy(&packed, srcVec, sizeof(packed));
-                        decompressed[0] = packed & 0x1Fu;
-                        decompressed[1] = (packed >> 5) & 0x1Fu;
-                        decompressed[2] = (packed >> 10) & 0x1Fu;
-                        decompressed[3] = (packed >> 15) & 0x01u;
+                        decompressed[0] = (packed & 0x1Fu) << 3;
+                        decompressed[1] = ((packed >> 5) & 0x1Fu) << 3;
+                        decompressed[2] = ((packed >> 10) & 0x1Fu) << 3;
+                        decompressed[3] = ((packed >> 15) & 0x01u) << 7;
                     }
                     else
                     {

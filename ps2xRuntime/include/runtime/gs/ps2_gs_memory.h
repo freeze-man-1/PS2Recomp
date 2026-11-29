@@ -585,4 +585,8 @@ namespace GSMem
 	u32 ReadP4HH(u8* data, u32 bp, u32 bw, u32 x, u32 y);
 
 	u32 ReadNull(u8* data, u32 bp, u32 bw, u32 x, u32 y);
+
+	// The 256-byte block (0..16383) holding pixel (x, y) of a buffer in format `psm` (GS_PSM_* value). Needs
+	// InitLookupTables().
+	u32 BlockIndex(u32 psm, u32 bp, u32 bw, u32 x, u32 y);
 }
