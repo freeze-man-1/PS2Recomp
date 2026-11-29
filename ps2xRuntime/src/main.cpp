@@ -12,6 +12,9 @@
 #endif
 
 #include <iostream>
+#if defined(_WIN32)
+#include <io.h>
+#endif
 #include <string>
 #include <filesystem>
 #include <exception>
@@ -182,14 +185,23 @@ namespace
 }
 
 // PS2X_LOG_FILE=<path>: all output goes to that file. The Windows game has no console window (writing to one
-// held the game back), so this is how a log is taken there.
+// held the game back): unless its output is already redirected, it writes sfc-game.log next to settings.ini.
 static void redirectStdioToLogFile()
 {
     // Emptied once, then both streams append: each write lands at the end, whichever stream made it.
 #if defined(_WIN32)
+    std::wstring fallback;
     const wchar_t *path = _wgetenv(L"PS2X_LOG_FILE");
     if (!path || !*path)
-        return;
+    {
+        if (const int fd = _fileno(stderr); fd >= 0 && !_isatty(fd))
+            return; // started with its output redirected to a file or pipe already
+        std::error_code ec;
+        const std::filesystem::path dir = ps2x::settings::configDir();
+        std::filesystem::create_directories(dir, ec);
+        fallback = (dir / "sfc-game.log").wstring();
+        path = fallback.c_str();
+    }
     if (FILE *f = _wfopen(path, L"w"))
         std::fclose(f);
     if (!_wfreopen(path, L"a", stdout))
