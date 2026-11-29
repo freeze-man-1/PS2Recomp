@@ -304,6 +304,11 @@ namespace ps2x::settings
         put("PS2X_LANG_DIR", s.get("paths.lang_dir"));
         put("PS2X_MC_DIR", s.get("paths.memcard_dir"));
         put("PS2X_STATE_DIR", s.get("paths.state_dir"));
+        // An [env] section sets any PS2X_* variable by name (diagnostics such as "PS2X_PERF_LOG = 1"), for players who
+        // start the game without a command line.
+        for (const auto &[key, value] : s.values())
+            if (key.rfind("env.PS2X_", 0) == 0)
+                put(key.c_str() + 4, value);
     }
 
     std::vector<Language> availableLanguages(const std::filesystem::path &langDir)

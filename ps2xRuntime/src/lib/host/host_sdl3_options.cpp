@@ -635,7 +635,6 @@ namespace ps2x::options
 
         struct PerfLog
         {
-            bool enabled = std::getenv("PS2X_PERF_LOG") != nullptr;
             uint64_t startNs = 0u, lastNs = 0u, lastVsync = 0u, lastBuffer = ~0ull, flips = 0u;
             std::unordered_map<uint64_t, double> lastCpu;
         } g_perf;
@@ -698,7 +697,9 @@ namespace ps2x::options
 
     void noteFrame(uint64_t displayBuffer, uint64_t vsyncTick)
     {
-        if (g_perf.enabled)
+        // Read on the first frame, after the settings file's [env] section has been applied.
+        static const bool perfEnabled = std::getenv("PS2X_PERF_LOG") != nullptr;
+        if (perfEnabled)
             perfFrame(displayBuffer, vsyncTick, SDL_GetTicksNS());
         const uint64_t now = SDL_GetTicksNS();
         if (g_rate.startNs == 0u || vsyncTick < g_rate.lastVsync)
