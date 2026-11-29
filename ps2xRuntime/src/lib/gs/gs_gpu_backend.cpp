@@ -4262,7 +4262,9 @@ public:
         wake();
         m_thread.join();
     }
-    bool here() const { return std::this_thread::get_id() == m_thread.get_id(); }
+    // The id is kept: on Windows, std::thread::get_id() asks the OS each time (GetThreadId), and under Wine every
+    // such call is a round trip to wineserver. here() runs on every GS call.
+    bool here() const { return std::this_thread::get_id() == m_id.load(std::memory_order_relaxed); }
 
     void submit(const GSPrimitiveBatch &batch)
     {
@@ -4389,6 +4391,7 @@ private:
     }
     void run()
     {
+        m_id.store(std::this_thread::get_id(), std::memory_order_relaxed);
 #if defined(__linux__)
         pthread_setname_np(pthread_self(), "GSThread");
         ps2x::startThreadProfiler("gs"); // PS2X_PROFILE=1 PS2X_PROFILE_THREAD=gs
@@ -4492,6 +4495,7 @@ private:
     std::mutex m_sleepMutex, m_doneMutex;
     std::condition_variable m_sleepCv, m_doneCv;
     std::thread m_thread;
+    std::atomic<std::thread::id> m_id{};
 };
 
 struct GSGpuBackend::HostState
