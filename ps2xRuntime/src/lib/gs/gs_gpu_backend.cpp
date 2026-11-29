@@ -676,6 +676,79 @@ struct GSGpuBackend::Recorder
     std::vector<Command> cmds;
     std::vector<GpuVertex> verts;
     bool lastDrawMergeable = false;
+    // Without framebuffer fetch an accurate draw's primitives must not overlap (each pixel reads the destination
+    // as it was before the draw). Its triangles are kept here so that a new one is tested against them exactly:
+    // a strip's neighbours share an edge, so their boxes overlap but no pixel does.
+    struct OpenTri
+    {
+        double x[3], y[3];
+        double minX, minY, maxX, maxY;
+    };
+    std::vector<OpenTri> openTris; // triangles of cmds.back(), valid while openTrisOk
+    bool openTrisOk = false;
+    static constexpr size_t kMaxOpenTris = 64u; // bounds the test's cost; a longer run starts a new draw
+
+    static OpenTri makeTri(const GpuVertex *v)
+    {
+        OpenTri t{};
+        for (int i = 0; i < 3; ++i)
+        {
+            t.x[i] = v[i].x;
+            t.y[i] = v[i].y;
+        }
+        t.minX = std::min({t.x[0], t.x[1], t.x[2]});
+        t.maxX = std::max({t.x[0], t.x[1], t.x[2]});
+        t.minY = std::min({t.y[0], t.y[1], t.y[2]});
+        t.maxY = std::max({t.y[0], t.y[1], t.y[2]});
+        return t;
+    }
+    // Whether the edge of `a` from vertex i to the next separates `b` from `a`. Touching the edge's line counts only
+    // when the edge is one `b` shares (both ends the same points): the fill rule then gives each pixel on it to one
+    // of the two. Any other contact counts as overlap.
+    static bool separates(const OpenTri &a, int i, const OpenTri &b)
+    {
+        const int j = (i + 1) % 3, k = (i + 2) % 3;
+        const double ex = a.x[j] - a.x[i], ey = a.y[j] - a.y[i];
+        const double side = ex * (a.y[k] - a.y[i]) - ey * (a.x[k] - a.x[i]);
+        if (side == 0.0)
+            return false;
+        bool shared[2] = {false, false};
+        for (int m = 0; m < 3; ++m)
+        {
+            shared[0] |= b.x[m] == a.x[i] && b.y[m] == a.y[i];
+            shared[1] |= b.x[m] == a.x[j] && b.y[m] == a.y[j];
+        }
+        const bool sharedEdge = shared[0] && shared[1];
+        for (int m = 0; m < 3; ++m)
+        {
+            const double d = (ex * (b.y[m] - a.y[i]) - ey * (b.x[m] - a.x[i])) * side;
+            if (d > 0.0 || (d == 0.0 && !sharedEdge))
+                return false;
+        }
+        return true;
+    }
+    static bool degenerate(const OpenTri &t)
+    {
+        return (t.x[1] - t.x[0]) * (t.y[2] - t.y[0]) - (t.y[1] - t.y[0]) * (t.x[2] - t.x[0]) == 0.0; // covers no pixel
+    }
+    static bool overlap(const OpenTri &a, const OpenTri &b)
+    {
+        if (a.maxX < b.minX || b.maxX < a.minX || a.maxY < b.minY || b.maxY < a.minY)
+            return false;
+        if (degenerate(a) || degenerate(b))
+            return false;
+        for (int i = 0; i < 3; ++i)
+            if (separates(a, i, b) || separates(b, i, a))
+                return false;
+        return true;
+    }
+    bool overlapsOpenTris(const OpenTri &t) const
+    {
+        for (const OpenTri &o : openTris)
+            if (overlap(o, t))
+                return true;
+        return false;
+    }
 
     // Authoritative mode: called before local memory over `pages` is read or partially
     // overwritten, to write GL-rendered tiles back first. May replay (and drop) every
@@ -2416,7 +2489,21 @@ struct GSGpuBackend::Recorder
         {
             Command &last = cmds.back();
             const bool overlaps = bx0 <= last.box[2] && bx1 >= last.box[0] && by0 <= last.box[3] && by1 >= last.box[1];
-            if (!ds.accurate || !overlaps || g_fbFetch.load(std::memory_order_relaxed))
+            bool merge = !ds.accurate || !overlaps || g_fbFetch.load(std::memory_order_relaxed);
+            if (ds.accurate && !g_fbFetch.load(std::memory_order_relaxed))
+            {
+                if (isTriangle && added == 3u && openTrisOk)
+                {
+                    const OpenTri t = makeTri(&verts[firstVertex]);
+                    if (!merge)
+                        merge = openTris.size() < kMaxOpenTris && !overlapsOpenTris(t);
+                    if (merge)
+                        openTris.push_back(t);
+                }
+                else if (merge)
+                    openTrisOk = false; // a box-tested sprite or line joined: later triangles fall back to boxes
+            }
+            if (merge)
             {
                 last.count += added;
                 last.box[0] = std::min(last.box[0], bx0);
@@ -2437,6 +2524,10 @@ struct GSGpuBackend::Recorder
         c.box[3] = by1;
         cmds.push_back(std::move(c));
         lastDrawMergeable = mergeable;
+        openTris.clear();
+        openTrisOk = ds.accurate && isTriangle && added == 3u;
+        if (openTrisOk)
+            openTris.push_back(makeTri(&verts[firstVertex]));
         ++stats.draws;
     }
 
