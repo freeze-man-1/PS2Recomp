@@ -9,7 +9,7 @@
 #include "runtime/ps2_savestate.h"
 
 #include <SDL3/SDL.h>
-#include <GLES3/gl3.h>
+#include "runtime/ps2_gl.h"
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #define STB_IMAGE_WRITE_STATIC
@@ -33,6 +33,8 @@ namespace ps2x::host
         SDL_Window *g_window = nullptr;
         SDL_GLContext g_glContext = nullptr;
         SDL_GLContext g_workerContext = nullptr; // shared, surfaceless, for the GS thread
+        // Windows (WGL) cannot bind a context without a window: the GS thread gets a hidden one of its own.
+        SDL_Window *g_workerWindow = nullptr;
         // EGL entry points for binding the worker context without a surface. SDL's
         // SDL_GL_MakeCurrent(nullptr, ctx) releases the context on Wayland instead.
         void *g_eglDisplay = nullptr;
@@ -706,6 +708,16 @@ void main()
             }
             g_glContext = SDL_GL_CreateContext(g_window);
         }
+#if defined(PS2X_GL_LOADER)
+        std::string missingGl;
+        if (g_window && g_glContext && SDL_GL_MakeCurrent(g_window, g_glContext) && !ps2x::gl::load(&missingGl))
+        {
+            std::fprintf(stderr, "[host:sdl3] the OpenGL ES driver lacks: %s\n", missingGl.c_str());
+            SDL_SetError("the graphics driver has no OpenGL ES 3.1 function %s", missingGl.c_str());
+            SDL_GL_DestroyContext(g_glContext);
+            g_glContext = nullptr;
+        }
+#endif
         if (!g_window || !g_glContext || !SDL_GL_MakeCurrent(g_window, g_glContext) || !createBlitPipeline())
         {
             std::fprintf(stderr, "[host:sdl3] GLES 3.0 window/context creation failed: %s\n", SDL_GetError());
@@ -721,7 +733,12 @@ void main()
         // Shared worker context for a GPU rasterizer on another thread. Creating it makes it
         // current here, so restore the presentation context afterwards.
         SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
+#if defined(_WIN32)
+        g_workerWindow = SDL_CreateWindow("ps2x gs worker", 1, 1, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
+        g_workerContext = g_workerWindow ? SDL_GL_CreateContext(g_workerWindow) : nullptr;
+#else
         g_workerContext = SDL_GL_CreateContext(g_window);
+#endif
         SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 0);
         SDL_GL_MakeCurrent(g_window, g_glContext);
         if (!g_workerContext)
@@ -816,6 +833,9 @@ void main()
             if (g_workerContext)
                 SDL_GL_DestroyContext(g_workerContext);
             g_workerContext = nullptr;
+            if (g_workerWindow)
+                SDL_DestroyWindow(g_workerWindow);
+            g_workerWindow = nullptr;
             SDL_GL_MakeCurrent(g_window, g_glContext);
             SDL_GL_DestroyContext(g_glContext);
             g_glContext = nullptr;
@@ -927,7 +947,7 @@ void main()
             }
             return true;
         }
-        if (!SDL_GL_MakeCurrent(nullptr, g_workerContext))
+        if (!SDL_GL_MakeCurrent(g_workerWindow, g_workerContext)) // g_workerWindow: Windows only
         {
             std::fprintf(stderr, "[host:sdl3] worker context make-current failed: %s\n", SDL_GetError());
             return false;

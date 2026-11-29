@@ -155,7 +155,9 @@ else()
                 src/lib/host/host_sdl3_imgui.cpp
                 src/lib/host/host_sdl3_options.cpp
             )
-            target_compile_definitions(ps2_host_imgui PRIVATE IMGUI_IMPL_OPENGL_ES3)
+            if(NOT WIN32)
+                target_compile_definitions(ps2_host_imgui PRIVATE IMGUI_IMPL_OPENGL_ES3)
+            endif() # Windows: ImGui's own loader, with the "#version 300 es" shaders asked for at init
             target_include_directories(ps2_host_imgui PUBLIC "${PS2X_IMGUI_SOURCE_DIR}/backends")
             target_link_libraries(ps2_host_imgui PUBLIC imgui SDL3::SDL3-static ps2_host_backend ps2_settings)
         else()
@@ -186,6 +188,14 @@ else()
             "${CMAKE_CURRENT_SOURCE_DIR}/include"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/host")
     endif()
+endif()
+
+# Look up the GL functions while running instead of linking libGLESv2 (runtime/ps2_gl.h). Needed on Windows;
+# elsewhere it is there to test that path.
+if(WIN32)
+    option(PS2X_GL_LOADER "Look up OpenGL ES functions at run time" ON)
+else()
+    option(PS2X_GL_LOADER "Look up OpenGL ES functions at run time" OFF)
 endif()
 
 add_library(ps2_host_backend INTERFACE)
@@ -303,8 +313,13 @@ elseif(PS2X_HOST_BACKEND STREQUAL "sdl3")
         target_link_libraries(ps2_host_backend INTERFACE SDL3::SDL3-static)
         target_link_options(ps2_host_backend INTERFACE -sMAX_WEBGL_VERSION=2 -sMIN_WEBGL_VERSION=2)
     else()
-        find_library(PS2X_GLESV2_LIBRARY NAMES GLESv2 REQUIRED)
-        target_link_libraries(ps2_host_backend INTERFACE SDL3::SDL3-static ${PS2X_GLESV2_LIBRARY})
+        if(WIN32)
+            # No GLES library on Windows: runtime/ps2_gl.h looks the functions up (PS2X_GL_LOADER).
+            target_link_libraries(ps2_host_backend INTERFACE SDL3::SDL3-static)
+        else()
+            find_library(PS2X_GLESV2_LIBRARY NAMES GLESv2 REQUIRED)
+            target_link_libraries(ps2_host_backend INTERFACE SDL3::SDL3-static ${PS2X_GLESV2_LIBRARY})
+        endif()
     endif()
 else()
     target_link_libraries(ps2_host_backend INTERFACE raylib)
@@ -497,9 +512,16 @@ add_library(ps2_runtime STATIC
 )
 
 if(PS2X_HOST_BACKEND STREQUAL "sdl3")
-    target_sources(ps2_runtime PRIVATE src/lib/host/host_sdl3.cpp src/lib/gs/gs_gpu_backend.cpp)
+    target_sources(ps2_runtime PRIVATE src/lib/host/host_sdl3.cpp src/lib/gs/gs_gpu_backend.cpp
+                                       src/lib/host/ps2_gl_loader.cpp)
     # Private: keeps the recompiled-code target's flags (and its object cache) unchanged.
     target_compile_definitions(ps2_runtime PRIVATE PS2X_HAS_GLES3=1)
+    if(PS2X_GL_LOADER)
+        target_compile_definitions(ps2_runtime PRIVATE PS2X_GL_LOADER=1)
+        if(WIN32)
+            target_include_directories(ps2_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/khronos")
+        endif()
+    endif()
     target_include_directories(ps2_runtime PRIVATE "${PS2X_STB_SOURCE_DIR}")
 else()
     target_sources(ps2_runtime PRIVATE src/lib/host/host_raylib.cpp)

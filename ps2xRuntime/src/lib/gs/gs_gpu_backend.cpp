@@ -20,7 +20,7 @@
 #include "runtime/gs/ps2_gs_common.h"
 #include "runtime/gs/ps2_gs_memory.h"
 
-#include <GLES3/gl31.h>
+#include "runtime/ps2_gl.h"
 #include <pthread.h>
 
 #include <algorithm>
