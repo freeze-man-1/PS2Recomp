@@ -14,6 +14,7 @@
 // blend factors above 1.0 saturate, partial-byte FBMSK writes the whole channel, triangle edges
 // follow GL's top-left rule instead of the CPU path's inclusive edges.
 
+#include "ThreadNaming.h"
 #include "runtime/gs/gs_gpu_backend.h"
 
 #include "ps2_host_backend.h"
@@ -4541,8 +4542,8 @@ private:
     void run()
     {
         m_id.store(std::this_thread::get_id(), std::memory_order_relaxed);
+        ThreadNaming::SetCurrentThreadName("GSThread");
 #if defined(__linux__)
-        pthread_setname_np(pthread_self(), "GSThread");
         ps2x::startThreadProfiler("gs"); // PS2X_PROFILE=1 PS2X_PROFILE_THREAD=gs
 #endif
         GSPrimitiveBatch batch{};
@@ -5757,7 +5758,9 @@ PresentationFrame GSGpuBackend::presentAuthoritative(const GSPresentationRequest
         g_dumping.store(true);
         std::fprintf(stderr, "[gs:gpu:dump] begin interval after present %llu\n", static_cast<unsigned long long>(g_presentCount));
     }
-    if (g_options.stats && (g_presentCount % 300u) == 0u)
+    // PS2X_PERF_LOG=1 prints these every 60 pictures, next to its per-second [perf] lines.
+    static const uint64_t statsEvery = std::getenv("PS2X_PERF_LOG") ? 60u : 300u;
+    if (g_options.stats && (g_presentCount % statsEvery) == 0u)
     {
         std::fprintf(stderr, "[gs:gpu:present] target=%d gl=%d %s\n", haveTarget ? surface : -1, useGl ? 1 : 0, r.lastPresent);
         const Stats stats = r.stats;

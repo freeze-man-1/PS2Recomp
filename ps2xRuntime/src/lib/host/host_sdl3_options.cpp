@@ -15,8 +15,24 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <tlhelp32.h>
+#elif defined(__linux__)
+#include <dirent.h>
+#include <unistd.h>
+#endif
 
 namespace ps2x::options
 {
@@ -536,8 +552,154 @@ namespace ps2x::options
         }
     }
 
+    namespace
+    {
+        // PS2X_PERF_LOG=1: once a second, the frame rate and the CPU time of the busiest threads ("GameThread" runs
+        // the game, "GSThread" records and submits GL work, the main thread presents). A thread near 100% is the
+        // limit even when the whole CPU looks idle.
+        struct ThreadSample
+        {
+            std::string name;
+            double seconds;
+        };
+        std::vector<std::pair<uint64_t, ThreadSample>> sampleThreads()
+        {
+            std::vector<std::pair<uint64_t, ThreadSample>> out;
+#if defined(_WIN32)
+            using GetThreadDescriptionFn = HRESULT(WINAPI *)(HANDLE, PWSTR *);
+            static const auto getDescription = reinterpret_cast<GetThreadDescriptionFn>(
+                reinterpret_cast<void *>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription")));
+            const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if (snap == INVALID_HANDLE_VALUE)
+                return out;
+            THREADENTRY32 te{};
+            te.dwSize = sizeof(te);
+            const DWORD pid = GetCurrentProcessId();
+            for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te))
+            {
+                if (te.th32OwnerProcessID != pid)
+                    continue;
+                const HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
+                if (!h)
+                    continue;
+                FILETIME c, e, k, u;
+                if (GetThreadTimes(h, &c, &e, &k, &u))
+                {
+                    const uint64_t t = ((static_cast<uint64_t>(k.dwHighDateTime) << 32) | k.dwLowDateTime) +
+                                       ((static_cast<uint64_t>(u.dwHighDateTime) << 32) | u.dwLowDateTime);
+                    std::string name;
+                    PWSTR desc = nullptr;
+                    if (getDescription && SUCCEEDED(getDescription(h, &desc)) && desc)
+                    {
+                        for (const wchar_t *w = desc; *w; ++w)
+                            name.push_back(*w < 128 ? static_cast<char>(*w) : '?');
+                        LocalFree(desc);
+                    }
+                    out.push_back({te.th32ThreadID, {name, static_cast<double>(t) / 1.0e7}});
+                }
+                CloseHandle(h);
+            }
+            CloseHandle(snap);
+#elif defined(__linux__)
+            static const double tick = static_cast<double>(sysconf(_SC_CLK_TCK));
+            if (DIR *d = opendir("/proc/self/task"))
+            {
+                while (const dirent *e = readdir(d))
+                {
+                    if (e->d_name[0] == '.')
+                        continue;
+                    const std::string base = std::string("/proc/self/task/") + e->d_name;
+                    char buf[1024] = {};
+                    FILE *f = std::fopen((base + "/stat").c_str(), "r");
+                    if (!f)
+                        continue;
+                    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+                    std::fclose(f);
+                    buf[n] = 0;
+                    const char *close = std::strrchr(buf, ')');
+                    if (!close)
+                        continue;
+                    unsigned long long ut = 0, st = 0;
+                    // Fields after the name: state ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt utime stime
+                    if (std::sscanf(close + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &ut, &st) != 2)
+                        continue;
+                    const char *open = std::strchr(buf, '(');
+                    std::string name(open + 1, close);
+                    out.push_back({std::strtoull(e->d_name, nullptr, 10), {name, static_cast<double>(ut + st) / tick}});
+                }
+                closedir(d);
+            }
+#endif
+            return out;
+        }
+
+        struct PerfLog
+        {
+            bool enabled = std::getenv("PS2X_PERF_LOG") != nullptr;
+            uint64_t startNs = 0u, lastNs = 0u, lastVsync = 0u, lastBuffer = ~0ull, flips = 0u;
+            std::unordered_map<uint64_t, double> lastCpu;
+        } g_perf;
+
+        void perfFrame(uint64_t displayBuffer, uint64_t vsyncTick, uint64_t now)
+        {
+            PerfLog &p = g_perf;
+            if (displayBuffer != p.lastBuffer)
+            {
+                ++p.flips;
+                p.lastBuffer = displayBuffer;
+            }
+            if (p.lastNs == 0u)
+            {
+                p.startNs = p.lastNs = now;
+                p.lastVsync = vsyncTick;
+                p.flips = 0u;
+                for (const auto &t : sampleThreads())
+                    p.lastCpu[t.first] = t.second.seconds;
+                return;
+            }
+            if (now - p.lastNs < 1'000'000'000ull)
+                return;
+            const double seconds = static_cast<double>(now - p.lastNs) / 1.0e9;
+            struct Busy
+            {
+                double pct;
+                uint64_t id;
+                std::string name;
+            };
+            std::vector<Busy> busy;
+            double total = 0.0;
+            std::unordered_map<uint64_t, double> cpu;
+            for (const auto &t : sampleThreads())
+            {
+                cpu[t.first] = t.second.seconds;
+                const auto it = p.lastCpu.find(t.first);
+                const double used = t.second.seconds - (it != p.lastCpu.end() ? it->second : 0.0);
+                total += used;
+                busy.push_back({100.0 * used / seconds, t.first, t.second.name});
+            }
+            p.lastCpu.swap(cpu);
+            std::sort(busy.begin(), busy.end(), [](const Busy &a, const Busy &b) { return a.pct > b.pct; });
+            std::string line;
+            char item[160];
+            for (size_t i = 0; i < busy.size() && i < 6u && busy[i].pct >= 1.0; ++i)
+            {
+                std::snprintf(item, sizeof(item), " %s:%.0f%%", busy[i].name.empty() ? std::to_string(busy[i].id).c_str() : busy[i].name.c_str(),
+                              busy[i].pct);
+                line += item;
+            }
+            std::fprintf(stderr, "[perf] t=%.1f fps=%.1f speed=%.0f%% cpu=%.0f%% threads:%s\n",
+                         static_cast<double>(now - p.startNs) / 1.0e9, p.flips / seconds,
+                         (vsyncTick - p.lastVsync) / seconds / 59.94 * 100.0, 100.0 * total / seconds, line.c_str());
+            p.lastNs = now;
+            p.lastVsync = vsyncTick;
+            p.flips = 0u;
+        }
+    }
+
     void noteFrame(uint64_t displayBuffer, uint64_t vsyncTick)
     {
+        if (g_perf.enabled)
+            perfFrame(displayBuffer, vsyncTick, SDL_GetTicksNS());
         const uint64_t now = SDL_GetTicksNS();
         if (g_rate.startNs == 0u || vsyncTick < g_rate.lastVsync)
         {
