@@ -215,6 +215,8 @@ namespace ps2x::host
     void setGameInputBlocked(bool blocked);
     // True once per press of the options hotkey (F10, or the gamepad's Guide button). Host thread only.
     bool optionsHotkeyPressed();
+    // True once per Escape press while the window is fullscreen. That press is kept from the game (no Circle).
+    bool leaveFullscreenPressed();
     // A message box for errors a player must see (no console on Windows). Works before initWindow().
     void showErrorDialog(const char *title, const char *message);
 }

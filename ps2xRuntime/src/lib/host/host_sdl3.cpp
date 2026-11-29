@@ -115,6 +115,8 @@ namespace ps2x::host
         float g_deadzone = 0.15f;
         bool g_inputBlocked = false;
         bool g_optionsHotkey = false;
+        bool g_leaveFullscreen = false; // Escape pressed in fullscreen
+        bool g_escapeHeld = false;      // ... and still down: kept from the pad
         Scaling g_scaling = Scaling::Aspect43;
         bool g_smooth = true;
         GLuint g_samplers[2] = {0u, 0u}; // nearest, linear
@@ -351,6 +353,8 @@ namespace ps2x::host
                     bits |= 1u << i;
                 }
             }
+            if (g_escapeHeld)
+                bits &= ~(1u << static_cast<uint32_t>(Key::Escape));
             if (g_inputBlocked)
                 bits &= kHostKeyBits;
             g_pressedBits = bits & ~g_prevKeyBits;
@@ -889,7 +893,14 @@ void main()
                 captureEvent(event);
                 if (event.key.scancode == SDL_SCANCODE_F10 && !event.key.repeat)
                     g_optionsHotkey = true;
+                if (event.key.scancode == SDL_SCANCODE_ESCAPE && !event.key.repeat && g_window &&
+                    (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN) != 0u)
+                    g_leaveFullscreen = g_escapeHeld = true;
                 stateKey(event.key);
+                break;
+            case SDL_EVENT_KEY_UP:
+                if (event.key.scancode == SDL_SCANCODE_ESCAPE)
+                    g_escapeHeld = false;
                 break;
             case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
                 captureEvent(event);
@@ -1232,6 +1243,13 @@ void main()
     {
         const bool pressed = g_optionsHotkey;
         g_optionsHotkey = false;
+        return pressed;
+    }
+
+    bool leaveFullscreenPressed()
+    {
+        const bool pressed = g_leaveFullscreen;
+        g_leaveFullscreen = false;
         return pressed;
     }
 

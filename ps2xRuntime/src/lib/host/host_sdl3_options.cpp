@@ -731,6 +731,15 @@ namespace ps2x::options
     {
         if (host::optionsHotkeyPressed())
             g_visible = !g_visible;
+        // Escape leaves fullscreen (with the overlay open it only closes the overlay).
+        if (host::leaveFullscreenPressed() && !g_visible)
+        {
+            Settings &s = settings::global();
+            s.set("display.mode", kModeIds[0]);
+            host::applyDisplay(displayFrom(s));
+            g_dirty = true;
+            save();
+        }
         syncVisibility();
         return g_visible || showFps();
     }

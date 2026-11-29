@@ -302,5 +302,6 @@ namespace ps2x::host
     void setStickDeadzone(float) {}
     void setGameInputBlocked(bool) {}
     bool optionsHotkeyPressed() { return false; }
+    bool leaveFullscreenPressed() { return false; }
     void showErrorDialog(const char *, const char *) {}
 }
