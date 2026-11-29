@@ -57,7 +57,7 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(rabbitizer)
 
 if (NOT TARGET rabbitizer)
-    file(GLOB_RECURSE RABBITIZER_SOURCES CONFIGURE_DEPENDS
+    file(GLOB_RECURSE RABBITIZER_SOURCES ${PS2X_CONFIGURE_DEPENDS}
         "${rabbitizer_SOURCE_DIR}/src/analysis/*.c"
         "${rabbitizer_SOURCE_DIR}/src/common/*.c"
         "${rabbitizer_SOURCE_DIR}/src/instructions/*.c"
@@ -73,11 +73,11 @@ if (NOT TARGET rabbitizer)
     )
 endif()
 
-file(GLOB_RECURSE PS2RECOMP_LIB_SOURCES CONFIGURE_DEPENDS
+file(GLOB_RECURSE PS2RECOMP_LIB_SOURCES ${PS2X_CONFIGURE_DEPENDS}
     src/lib/*.cpp
 )
 
-file(GLOB_RECURSE PS2RECOMP_HEADERS CONFIGURE_DEPENDS
+file(GLOB_RECURSE PS2RECOMP_HEADERS ${PS2X_CONFIGURE_DEPENDS}
     include/*.h
     include/*.hpp
 )
@@ -109,7 +109,7 @@ PUBLIC
     rabbitizer
 )
 
-file(GLOB_RECURSE PS2RECOMP_EXE_SOURCES CONFIGURE_DEPENDS
+file(GLOB_RECURSE PS2RECOMP_EXE_SOURCES ${PS2X_CONFIGURE_DEPENDS}
     src/runner/*.cpp
 )
 

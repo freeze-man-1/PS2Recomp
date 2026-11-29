@@ -488,7 +488,7 @@ function(ps2x_stage_ffmpeg_runtime_dlls target_name)
 endfunction()
 
 # VU1 programs of the game, translated by tools/vu1/lift_all.py (named in tools/vu1/program_names.py)
-file(GLOB PS2X_VU1_PROGRAMS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/vu/programs/vu1_*.cpp)
+file(GLOB PS2X_VU1_PROGRAMS ${PS2X_CONFIGURE_DEPENDS} ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/vu/programs/vu1_*.cpp)
 
 add_library(ps2_runtime STATIC
     src/lib/game_overrides.cpp
@@ -572,7 +572,7 @@ target_compile_definitions(ps2_runtime PRIVATE
     PS2X_HAS_FFMPEG=$<BOOL:${PS2X_ENABLE_FFMPEG}>
 )
 
-file(GLOB_RECURSE KERNEL_SRC_FILES CONFIGURE_DEPENDS
+file(GLOB_RECURSE KERNEL_SRC_FILES ${PS2X_CONFIGURE_DEPENDS}
     "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/Kernel/*.cpp"
 )
 
@@ -580,7 +580,7 @@ target_sources(ps2_runtime PRIVATE
     ${KERNEL_SRC_FILES}
 )
 
-file(GLOB RUNNER_SRC_FILES CONFIGURE_DEPENDS
+file(GLOB RUNNER_SRC_FILES ${PS2X_CONFIGURE_DEPENDS}
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/*.cpp"
 )
 
@@ -603,6 +603,9 @@ if(SFC_NATIVE_AUTO_FILES)
     set_target_properties(sfc_native_code PROPERTIES UNITY_BUILD OFF)
     if(NOT MSVC)
         target_compile_options(sfc_native_code PRIVATE -fwrapv) # the clean functions rely on 32-bit wrap-around, as the EE does
+        # They test several conditions with '|' on purpose (no branches, as the game's code does): Clang's "did you mean
+        # '||'" warning would fill the build log.
+        target_compile_options(sfc_native_code PRIVATE $<$<CXX_COMPILER_ID:Clang>:-Wno-bitwise-instead-of-logical>)
     endif()
     # -O1 without line tables halves their compile time and makes them smaller; release builds keep their own options.
     if(CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo" AND NOT MSVC)
@@ -711,6 +714,7 @@ target_link_libraries(ps2EntryRunner
     PRIVATE
     ps2_runtime
 )
+target_compile_options(ps2EntryRunner PRIVATE $<$<CXX_COMPILER_ID:Clang>:-Wno-bitwise-instead-of-logical>) # as above
 
 if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
     target_sources(ps2EntryRunner PRIVATE

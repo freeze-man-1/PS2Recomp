@@ -679,9 +679,29 @@ void main()
             std::fprintf(stderr, "[host:sdl3] SDL_Init failed: %s\n", SDL_GetError());
             return false;
         }
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+        // OpenGL ES 3.0, except on Windows: there drivers give OpenGL ES only through a WGL extension that AMD's and
+        // Wine's lack, so it asks for desktop OpenGL 4.5, which compiles the same "#version 300/310 es" shaders
+        // (ARB_ES3_1_compatibility is part of 4.5). The compatibility profile keeps every ES behaviour the code relies
+        // on. PS2X_GL_DESKTOP=0/1 picks one on any system.
+#if defined(PS2X_GL_LOADER)
+        bool desktopGl = true;
+#else
+        bool desktopGl = false;
+#endif
+        if (const char *v = std::getenv("PS2X_GL_DESKTOP"); v && *v)
+            desktopGl = v[0] != '0';
+        if (desktopGl)
+        {
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_COMPATIBILITY);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 5);
+        }
+        else
+        {
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+        }
         SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
         SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
         SDL_WindowFlags windowFlags = SDL_WINDOW_OPENGL | SDL_WINDOW_HIGH_PIXEL_DENSITY;

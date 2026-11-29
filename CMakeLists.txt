@@ -14,6 +14,14 @@ project(PS2RetroX)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(PS2X_BUILD_RECOMP "Build ps2xRecomp" ON)
+# Source globs re-checked on every build (CONFIGURE_DEPENDS). Off for one-shot builds that configure again themselves
+# after adding files (tools/setup/build_game.py): under Wine the check can make Ninja re-run CMake endlessly.
+option(PS2X_GLOB_CONFIGURE_DEPENDS "Re-check source globs on every build" ON)
+if(PS2X_GLOB_CONFIGURE_DEPENDS)
+    set(PS2X_CONFIGURE_DEPENDS CONFIGURE_DEPENDS)
+else()
+    set(PS2X_CONFIGURE_DEPENDS "")
+endif()
 option(PS2X_BUILD_RUNTIME "Build ps2xRuntime" ON)
 option(PS2X_BUILD_ANALYZER "Build ps2xAnalyzer" ON)
 option(PS2X_BUILD_TEST "Build ps2xTest" ON)

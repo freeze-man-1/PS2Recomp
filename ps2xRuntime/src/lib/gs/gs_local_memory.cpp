@@ -8,6 +8,7 @@
 #include "runtime/gs/ps2_gs_memory.h"
 #include "ps2_log.h"
 #include <atomic>
+#include <memory>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -859,9 +860,13 @@ PresentationFrame GSLocalMemory::Present(const GSPresentationRequest &request)
     if (snapshot.empty())
         return {};
 
-    thread_local GSLocalMemory snapshotBackend;
-    snapshotBackend.Initialize(snapshot.data(), static_cast<uint32_t>(snapshot.size()));
-    return snapshotBackend.PresentFromLocalMemory(request);
+    // On the heap: GSLocalMemory is over-aligned (alignas(64) page cache), which Windows' thread-local storage does not
+    // honour, and the compiler's aligned AVX stores into a thread_local one fault there.
+    thread_local std::unique_ptr<GSLocalMemory> snapshotBackend;
+    if (!snapshotBackend)
+        snapshotBackend = std::make_unique<GSLocalMemory>();
+    snapshotBackend->Initialize(snapshot.data(), static_cast<uint32_t>(snapshot.size()));
+    return snapshotBackend->PresentFromLocalMemory(request);
 }
 
 PresentationFrame GSLocalMemory::PresentGeometry(const GSPresentationRequest &request)
