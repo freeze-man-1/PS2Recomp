@@ -17,6 +17,7 @@
 #include <exception>
 #include <algorithm>
 #include <cstdlib>
+#include <cstdio>
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -180,10 +181,40 @@ namespace
     }
 }
 
+// PS2X_LOG_FILE=<path>: all output goes to that file. The Windows game has no console window (writing to one
+// held the game back), so this is how a log is taken there.
+static void redirectStdioToLogFile()
+{
+    // Emptied once, then both streams append: each write lands at the end, whichever stream made it.
+#if defined(_WIN32)
+    const wchar_t *path = _wgetenv(L"PS2X_LOG_FILE");
+    if (!path || !*path)
+        return;
+    if (FILE *f = _wfopen(path, L"w"))
+        std::fclose(f);
+    if (!_wfreopen(path, L"a", stdout))
+        return;
+    _wfreopen(path, L"a", stderr);
+#else
+    const char *path = std::getenv("PS2X_LOG_FILE");
+    if (!path || !*path)
+        return;
+    if (FILE *f = std::fopen(path, "w"))
+        std::fclose(f);
+    if (!std::freopen(path, "a", stdout))
+        return;
+    std::freopen(path, "a", stderr);
+#endif
+    std::setvbuf(stdout, nullptr, _IOFBF, 1u << 16);
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
+}
+
 int main(int argc, char *argv[])
 {
 #if defined(__ANDROID__)
     redirectStdioToLogcat();
+#elif !defined(PLATFORM_VITA)
+    redirectStdioToLogFile();
 #endif
     setupTerminateLogger();
 
