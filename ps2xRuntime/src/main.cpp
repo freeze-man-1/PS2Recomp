@@ -231,6 +231,8 @@ int main(int argc, char *argv[])
             {
                 auto *panel = static_cast<PS2DebugPanel *>(userData);
                 const bool showPanel = panel->update();
+                const auto &gs = rt.memory().gs();
+                ps2x::options::noteFrame(gs.dispfb1 ^ (gs.dispfb2 << 1), rt.eeScheduler().currentVSyncTick());
                 const bool showOptions = ps2x::options::update();
                 if (!showPanel && !showOptions)
                     return;

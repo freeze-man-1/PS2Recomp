@@ -22,4 +22,5 @@ namespace ps2x::options
     void applySaved() {}
     bool update() { return false; }
     void draw() {}
+    void noteFrame(uint64_t, uint64_t) {}
 }

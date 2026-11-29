@@ -286,6 +286,14 @@ namespace ps2x::options
                 s.setBool("display.vsync", vsync);
                 g_dirty = true;
             }
+            bool showFps = s.getBool("display.show_fps", false);
+            if (ImGui::Checkbox("Show frame rate", &showFps))
+            {
+                s.setBool("display.show_fps", showFps);
+                g_dirty = true;
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Top left: pictures the game draws per second, and its speed (100%% = full speed)");
 
             ImGui::SeparatorText("Rendering (applies after a restart)");
             int renderer = indexOf(kRendererIds, s.get("display.renderer", "gpu"), 0);
@@ -494,16 +502,81 @@ namespace ps2x::options
         }
     }
 
+    namespace
+    {
+        // Frame rate: game pictures (display buffer changes) and vsyncs counted over half a second.
+        struct FrameRate
+        {
+            uint64_t lastBuffer = ~0ull, lastVsync = 0u, startVsync = 0u, flips = 0u, startNs = 0u;
+            float fps = 0.0f, speed = 0.0f;
+            bool valid = false;
+        } g_rate;
+
+        bool showFps() { return settings::global().getBool("display.show_fps", false); }
+
+        void drawFrameRate()
+        {
+            const ImGuiViewport *vp = ImGui::GetMainViewport();
+            const float scale = std::clamp(vp->Size.y / 720.0f, 1.0f, 3.0f);
+            ImGui::PushFont(nullptr, 16.0f * scale);
+            ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + 8.0f * scale, vp->Pos.y + 8.0f * scale), ImGuiCond_Always);
+            ImGui::SetNextWindowBgAlpha(0.55f);
+            const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+                                           ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
+                                           ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoMove;
+            if (ImGui::Begin("##fps", nullptr, flags))
+            {
+                if (g_rate.valid)
+                    ImGui::Text("%.0f FPS  %.0f%%", g_rate.fps, g_rate.speed);
+                else
+                    ImGui::TextUnformatted("-- FPS");
+            }
+            ImGui::End();
+            ImGui::PopFont();
+        }
+    }
+
+    void noteFrame(uint64_t displayBuffer, uint64_t vsyncTick)
+    {
+        const uint64_t now = SDL_GetTicksNS();
+        if (g_rate.startNs == 0u || vsyncTick < g_rate.lastVsync)
+        {
+            g_rate = FrameRate{};
+            g_rate.startNs = now;
+            g_rate.startVsync = vsyncTick;
+        }
+        if (displayBuffer != g_rate.lastBuffer)
+        {
+            if (g_rate.lastBuffer != ~0ull)
+                ++g_rate.flips;
+            g_rate.lastBuffer = displayBuffer;
+        }
+        g_rate.lastVsync = vsyncTick;
+        const uint64_t elapsed = now - g_rate.startNs;
+        if (elapsed >= 500'000'000ull)
+        {
+            const double seconds = static_cast<double>(elapsed) / 1.0e9;
+            g_rate.fps = static_cast<float>(g_rate.flips / seconds);
+            g_rate.speed = static_cast<float>((vsyncTick - g_rate.startVsync) / seconds / 59.94 * 100.0);
+            g_rate.valid = true;
+            g_rate.flips = 0u;
+            g_rate.startNs = now;
+            g_rate.startVsync = vsyncTick;
+        }
+    }
+
     bool update()
     {
         if (host::optionsHotkeyPressed())
             g_visible = !g_visible;
         syncVisibility();
-        return g_visible;
+        return g_visible || showFps();
     }
 
     void draw()
     {
+        if (showFps())
+            drawFrameRate();
         if (!g_visible)
             return;
         Settings &s = settings::global();
