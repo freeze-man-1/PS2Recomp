@@ -348,18 +348,24 @@ elseif(WIN32)
         "https://github.com/System233/ffmpeg-msvc-prebuilt/releases/download/${FFMPEG_PREBUILT_TAG}/ffmpeg-${FFMPEG_PREBUILT_TAG}-lgpl-amd64-shared.zip")
 
     set(PS2X_FFMPEG_DIR "" CACHE PATH
-        "A local FFmpeg install (include/, lib/*.lib, bin/*.dll); empty downloads a prebuilt one")
+        "A local FFmpeg install (include/, lib/*.lib or lib/lib*.dll.a, bin/*.dll); empty downloads a prebuilt one")
+    set(PS2X_FFMPEG_LIBS avcodec avformat avutil swresample swscale)
 
     if(PS2X_FFMPEG_DIR)
         set(FFMPEG_INCLUDE_DIR "${PS2X_FFMPEG_DIR}/include")
-        set(FFMPEG_LIB_DIR "${PS2X_FFMPEG_DIR}/lib")
-        if(NOT EXISTS "${FFMPEG_LIB_DIR}/avcodec.lib")
-            set(FFMPEG_LIB_DIR "${PS2X_FFMPEG_DIR}/bin")
-        endif()
         set(FFMPEG_BIN_DIR "${PS2X_FFMPEG_DIR}/bin")
-        if(NOT EXISTS "${FFMPEG_LIB_DIR}/avcodec.lib")
-            message(FATAL_ERROR "PS2X_FFMPEG_DIR=${PS2X_FFMPEG_DIR} has no avcodec.lib in lib/ or bin/")
-        endif()
+        # MSVC import libraries (name.lib) or MinGW ones (libname.dll.a), in lib/ or bin/.
+        foreach(lib IN LISTS PS2X_FFMPEG_LIBS)
+            unset(FFMPEG_IMPLIB_${lib})
+            foreach(candidate "lib/${lib}.lib" "bin/${lib}.lib" "lib/lib${lib}.dll.a")
+                if(NOT FFMPEG_IMPLIB_${lib} AND EXISTS "${PS2X_FFMPEG_DIR}/${candidate}")
+                    set(FFMPEG_IMPLIB_${lib} "${PS2X_FFMPEG_DIR}/${candidate}")
+                endif()
+            endforeach()
+            if(NOT FFMPEG_IMPLIB_${lib})
+                message(FATAL_ERROR "PS2X_FFMPEG_DIR=${PS2X_FFMPEG_DIR} has no import library for ${lib}")
+            endif()
+        endforeach()
         add_custom_target(ffmpeg_external)
     else()
         set(FFMPEG_PREFIX_DIR "${CMAKE_BINARY_DIR}/ThirdParty/ffmpeg-prefix")
@@ -367,6 +373,9 @@ elseif(WIN32)
         set(FFMPEG_INCLUDE_DIR "${FFMPEG_SOURCE_DIR}/include")
         set(FFMPEG_LIB_DIR "${FFMPEG_SOURCE_DIR}/bin")
         set(FFMPEG_BIN_DIR "${FFMPEG_SOURCE_DIR}/bin")
+        foreach(lib IN LISTS PS2X_FFMPEG_LIBS)
+            set(FFMPEG_IMPLIB_${lib} "${FFMPEG_LIB_DIR}/${lib}.lib")
+        endforeach()
 
         ExternalProject_Add(ffmpeg_external
             URL "${FFMPEG_PREBUILT_URL}"
@@ -387,35 +396,35 @@ elseif(WIN32)
     # Link against the import libraries shipped with the Windows DLLs.
     add_library(ffmpeg_avcodec STATIC IMPORTED GLOBAL)
     set_target_properties(ffmpeg_avcodec PROPERTIES
-        IMPORTED_LOCATION "${FFMPEG_LIB_DIR}/avcodec.lib"
+        IMPORTED_LOCATION "${FFMPEG_IMPLIB_avcodec}"
         INTERFACE_INCLUDE_DIRECTORIES "${FFMPEG_INCLUDE_DIR}"
     )
     add_dependencies(ffmpeg_avcodec ffmpeg_external)
 
     add_library(ffmpeg_avformat STATIC IMPORTED GLOBAL)
     set_target_properties(ffmpeg_avformat PROPERTIES
-        IMPORTED_LOCATION "${FFMPEG_LIB_DIR}/avformat.lib"
+        IMPORTED_LOCATION "${FFMPEG_IMPLIB_avformat}"
         INTERFACE_INCLUDE_DIRECTORIES "${FFMPEG_INCLUDE_DIR}"
     )
     add_dependencies(ffmpeg_avformat ffmpeg_external)
 
     add_library(ffmpeg_avutil STATIC IMPORTED GLOBAL)
     set_target_properties(ffmpeg_avutil PROPERTIES
-        IMPORTED_LOCATION "${FFMPEG_LIB_DIR}/avutil.lib"
+        IMPORTED_LOCATION "${FFMPEG_IMPLIB_avutil}"
         INTERFACE_INCLUDE_DIRECTORIES "${FFMPEG_INCLUDE_DIR}"
     )
     add_dependencies(ffmpeg_avutil ffmpeg_external)
 
     add_library(ffmpeg_swresample STATIC IMPORTED GLOBAL)
     set_target_properties(ffmpeg_swresample PROPERTIES
-        IMPORTED_LOCATION "${FFMPEG_LIB_DIR}/swresample.lib"
+        IMPORTED_LOCATION "${FFMPEG_IMPLIB_swresample}"
         INTERFACE_INCLUDE_DIRECTORIES "${FFMPEG_INCLUDE_DIR}"
     )
     add_dependencies(ffmpeg_swresample ffmpeg_external)
 
     add_library(ffmpeg_swscale STATIC IMPORTED GLOBAL)
     set_target_properties(ffmpeg_swscale PROPERTIES
-        IMPORTED_LOCATION "${FFMPEG_LIB_DIR}/swscale.lib"
+        IMPORTED_LOCATION "${FFMPEG_IMPLIB_swscale}"
         INTERFACE_INCLUDE_DIRECTORIES "${FFMPEG_INCLUDE_DIR}"
     )
     add_dependencies(ffmpeg_swscale ffmpeg_external)
