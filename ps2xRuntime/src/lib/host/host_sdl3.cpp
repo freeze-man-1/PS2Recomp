@@ -26,6 +26,11 @@
 #include <unordered_map>
 #include <vector>
 
+namespace ps2x::pacing
+{
+    extern std::atomic<bool> g_presentsFollowGame; // ps2_runtime.cpp
+}
+
 namespace ps2x::host
 {
     namespace
@@ -571,7 +576,9 @@ void main()
             captureWindowIfRequested();
             SDL_GL_SwapWindow(g_window);
 
-            if (!g_vsync)
+            // Without vsync the window keeps 60 frames/s itself, unless the runtime presents after each guest vertical
+            // blank (ps2_runtime.cpp), which paces it already.
+            if (!g_vsync && !ps2x::pacing::g_presentsFollowGame.load(std::memory_order_relaxed))
             {
                 constexpr uint64_t kFrameNs = 1'000'000'000ull / 60ull;
                 g_nextFrameNs += kFrameNs;

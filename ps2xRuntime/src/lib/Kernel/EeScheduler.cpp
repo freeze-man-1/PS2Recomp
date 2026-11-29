@@ -6,6 +6,11 @@
 #include <iostream>
 #include "runtime/ee_scheduler.h"
 
+namespace ps2x::pacing
+{
+    void noteVBlank(); // ps2_runtime.cpp: lets the window present the new picture
+}
+
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
 
@@ -1921,6 +1926,7 @@ void EeScheduler::processEvent(const EeEvent &event)
         break;
     case EeEventType::VBlankStart:
         ++m_vsyncTick;
+        ps2x::pacing::noteVBlank();
         ps2x::movie::onVBlank(m_runtime, m_vsyncTick, m_eeCycle);
         // PS2X_STALL_LOG=1: report every vertical blank more than 60 ms after the one before.
         if (static const bool s_stallLog = std::getenv("PS2X_STALL_LOG") != nullptr; s_stallLog)

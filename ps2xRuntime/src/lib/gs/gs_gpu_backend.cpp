@@ -43,6 +43,13 @@
 #include <string>
 #include <thread>
 
+namespace ps2x::perf
+{
+    // Read by the per-second log (PS2X_PERF_LOG): time the game thread waited for the GS thread at a picture's end,
+    // and time the window waited for a picture's snapshot.
+    std::atomic<uint64_t> latchWaitNs{0u}, latchWaitMaxNs{0u}, presentWaitNs{0u};
+}
+
 namespace
 {
     constexpr uint32_t kSurfaceHeight = 512u;
@@ -4463,7 +4470,15 @@ public:
     void latch(const GSPresentationRequest &request)
     {
         // At most one whole frame waits in the queue.
-        waitFor(m_latchSeq);
+        if (m_consumed.load(std::memory_order_acquire) < m_latchSeq)
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            waitFor(m_latchSeq);
+            const uint64_t ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+            ps2x::perf::latchWaitNs.fetch_add(ns, std::memory_order_relaxed);
+            if (ns > ps2x::perf::latchWaitMaxNs.load(std::memory_order_relaxed))
+                ps2x::perf::latchWaitMaxNs.store(ns, std::memory_order_relaxed);
+        }
         post(Type::Latch, &request, sizeof(request));
         m_latchSeq = m_written.load(std::memory_order_relaxed);
         wake();
@@ -5651,8 +5666,12 @@ PresentationFrame GSGpuBackend::presentAuthoritative(const GSPresentationRequest
             h.learn(geometry);
             ++r.stats.presentWaits;
             const auto snapshotDone = [&] { return m_gl->presentSlots[slot].serial >= target; };
-            if (m_exactPresents ? (h.flushed.wait(lock, snapshotDone), true)
-                                : h.flushed.wait_for(lock, std::chrono::milliseconds(8), snapshotDone))
+            const auto waitStart = std::chrono::steady_clock::now();
+            const bool snapped = m_exactPresents ? (h.flushed.wait(lock, snapshotDone), true)
+                                                 : h.flushed.wait_for(lock, std::chrono::milliseconds(8), snapshotDone);
+            ps2x::perf::presentWaitNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count()),
+                                                std::memory_order_relaxed);
+            if (snapped)
             {
                 h.nextSlot = slot ^ 1u;
                 snapSlot = static_cast<int32_t>(slot);

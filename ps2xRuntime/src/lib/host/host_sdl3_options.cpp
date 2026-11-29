@@ -17,6 +17,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <atomic>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -33,6 +35,11 @@
 #include <dirent.h>
 #include <unistd.h>
 #endif
+
+namespace ps2x::perf
+{
+    extern std::atomic<uint64_t> latchWaitNs, latchWaitMaxNs, presentWaitNs; // gs_gpu_backend.cpp
+}
 
 namespace ps2x::options
 {
@@ -636,12 +643,31 @@ namespace ps2x::options
         struct PerfLog
         {
             uint64_t startNs = 0u, lastNs = 0u, lastVsync = 0u, lastBuffer = ~0ull, flips = 0u;
+            // Window presents: count, longest gap between two, and presents that came two or more vblanks after the
+            // one before (a game picture the window may never have shown).
+            uint64_t presents = 0u, prevNs = 0u, maxGapNs = 0u, prevVsync = 0u, lateVsyncs = 0u;
             std::unordered_map<uint64_t, double> lastCpu;
         } g_perf;
+
+        struct Busy
+        {
+            double pct;
+            uint64_t id;
+            std::string name;
+        };
 
         void perfFrame(uint64_t displayBuffer, uint64_t vsyncTick, uint64_t now)
         {
             PerfLog &p = g_perf;
+            ++p.presents;
+            if (p.prevNs != 0u)
+            {
+                p.maxGapNs = std::max(p.maxGapNs, now - p.prevNs);
+                if (vsyncTick >= p.prevVsync + 2u)
+                    p.lateVsyncs += vsyncTick - p.prevVsync - 1u;
+            }
+            p.prevNs = now;
+            p.prevVsync = vsyncTick;
             if (displayBuffer != p.lastBuffer)
             {
                 ++p.flips;
@@ -651,47 +677,54 @@ namespace ps2x::options
             {
                 p.startNs = p.lastNs = now;
                 p.lastVsync = vsyncTick;
-                p.flips = 0u;
-                for (const auto &t : sampleThreads())
-                    p.lastCpu[t.first] = t.second.seconds;
+                p.flips = p.presents = p.maxGapNs = p.lateVsyncs = 0u;
                 return;
             }
             if (now - p.lastNs < 1'000'000'000ull)
                 return;
             const double seconds = static_cast<double>(now - p.lastNs) / 1.0e9;
-            struct Busy
+            char head[320];
+            std::snprintf(head, sizeof(head), "[perf] t=%.1f fps=%.1f speed=%.0f%% shown=%.1f gap=%.1fms missed=%llu gsWait=%.0fms(max %.1f) snapWait=%.0fms",
+                          static_cast<double>(now - p.startNs) / 1.0e9, p.flips / seconds,
+                          (vsyncTick - p.lastVsync) / seconds / 59.94 * 100.0, p.presents / seconds, p.maxGapNs / 1.0e6,
+                          static_cast<unsigned long long>(p.lateVsyncs), ps2x::perf::latchWaitNs.exchange(0u) / 1.0e6,
+                          ps2x::perf::latchWaitMaxNs.exchange(0u) / 1.0e6, ps2x::perf::presentWaitNs.exchange(0u) / 1.0e6);
+            // Thread CPU times on a thread of their own: listing threads costs Windows milliseconds, which on this (the
+            // window's) thread would delay a picture every second.
+            static std::atomic<bool> s_sampling{false};
+            if (!s_sampling.exchange(true))
             {
-                double pct;
-                uint64_t id;
-                std::string name;
-            };
-            std::vector<Busy> busy;
-            double total = 0.0;
-            std::unordered_map<uint64_t, double> cpu;
-            for (const auto &t : sampleThreads())
-            {
-                cpu[t.first] = t.second.seconds;
-                const auto it = p.lastCpu.find(t.first);
-                const double used = t.second.seconds - (it != p.lastCpu.end() ? it->second : 0.0);
-                total += used;
-                busy.push_back({100.0 * used / seconds, t.first, t.second.name});
+                std::thread([line = std::string(head), seconds]
+                {
+                    std::vector<Busy> busy;
+                    double total = 0.0;
+                    std::unordered_map<uint64_t, double> cpu;
+                    for (const auto &t : sampleThreads())
+                    {
+                        cpu[t.first] = t.second.seconds;
+                        const auto it = g_perf.lastCpu.find(t.first);
+                        const double used = t.second.seconds - (it != g_perf.lastCpu.end() ? it->second : 0.0);
+                        total += used;
+                        busy.push_back({100.0 * used / seconds, t.first, t.second.name});
+                    }
+                    const bool first = g_perf.lastCpu.empty();
+                    g_perf.lastCpu.swap(cpu);
+                    std::sort(busy.begin(), busy.end(), [](const Busy &a, const Busy &b) { return a.pct > b.pct; });
+                    std::string threads;
+                    char item[160];
+                    for (size_t i = 0; !first && i < busy.size() && i < 6u && busy[i].pct >= 1.0; ++i)
+                    {
+                        std::snprintf(item, sizeof(item), " %s:%.0f%%",
+                                      busy[i].name.empty() ? std::to_string(busy[i].id).c_str() : busy[i].name.c_str(), busy[i].pct);
+                        threads += item;
+                    }
+                    std::fprintf(stderr, "%s cpu=%.0f%% threads:%s\n", line.c_str(), first ? 0.0 : 100.0 * total / seconds, threads.c_str());
+                    s_sampling.store(false);
+                }).detach();
             }
-            p.lastCpu.swap(cpu);
-            std::sort(busy.begin(), busy.end(), [](const Busy &a, const Busy &b) { return a.pct > b.pct; });
-            std::string line;
-            char item[160];
-            for (size_t i = 0; i < busy.size() && i < 6u && busy[i].pct >= 1.0; ++i)
-            {
-                std::snprintf(item, sizeof(item), " %s:%.0f%%", busy[i].name.empty() ? std::to_string(busy[i].id).c_str() : busy[i].name.c_str(),
-                              busy[i].pct);
-                line += item;
-            }
-            std::fprintf(stderr, "[perf] t=%.1f fps=%.1f speed=%.0f%% cpu=%.0f%% threads:%s\n",
-                         static_cast<double>(now - p.startNs) / 1.0e9, p.flips / seconds,
-                         (vsyncTick - p.lastVsync) / seconds / 59.94 * 100.0, 100.0 * total / seconds, line.c_str());
             p.lastNs = now;
             p.lastVsync = vsyncTick;
-            p.flips = 0u;
+            p.flips = p.presents = p.maxGapNs = p.lateVsyncs = 0u;
         }
     }
 

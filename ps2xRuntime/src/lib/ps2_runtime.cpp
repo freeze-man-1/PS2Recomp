@@ -38,6 +38,26 @@
 #include <unordered_map>
 #include <sstream>
 
+namespace ps2x::pacing
+{
+    // The window shows a picture after each guest vertical blank instead of on a timer of its own: two clocks a hair
+    // apart drop one game frame and show another twice every second or so. PS2X_PRESENT_FOLLOW=0 turns it off.
+    std::mutex g_mutex;
+    std::condition_variable g_cv;
+    std::atomic<uint64_t> g_vblanks{0u};
+    std::atomic<bool> g_presentsFollowGame{false};
+
+    void noteVBlank() // EeScheduler, at every vertical blank
+    {
+        g_vblanks.fetch_add(1u, std::memory_order_release);
+        if (g_presentsFollowGame.load(std::memory_order_relaxed))
+        {
+            { std::lock_guard<std::mutex> lock(g_mutex); }
+            g_cv.notify_all();
+        }
+    }
+}
+
 namespace ps2_stubs
 {
     void resetSifState();
@@ -2767,6 +2787,22 @@ void PS2Runtime::run()
             auto *self = static_cast<PS2Runtime *>(user);
             self->m_debugUiDrawCallback(*self, self->m_debugUiUserData);
         };
+        static const bool s_followGame = []
+        {
+            const char *v = std::getenv("PS2X_PRESENT_FOLLOW");
+            return !(v && v[0] == '0');
+        }();
+        if (s_followGame)
+        {
+            static uint64_t s_shownVblank = 0u;
+            ps2x::pacing::g_presentsFollowGame.store(true, std::memory_order_relaxed);
+            std::unique_lock<std::mutex> lock(ps2x::pacing::g_mutex);
+            // Bounded, so the window stays live (overlay, input) while the guest is stopped or loading.
+            ps2x::pacing::g_cv.wait_for(lock, std::chrono::milliseconds(34), [this]
+                                        { return ps2x::pacing::g_vblanks.load(std::memory_order_acquire) != s_shownVblank ||
+                                                 isStopRequested(); });
+            s_shownVblank = ps2x::pacing::g_vblanks.load(std::memory_order_acquire);
+        }
         const auto stallT0 = std::chrono::steady_clock::now();
         ps2x::host::beginFrame();
         const auto stallT1 = std::chrono::steady_clock::now();
