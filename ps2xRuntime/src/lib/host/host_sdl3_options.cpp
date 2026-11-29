@@ -38,7 +38,8 @@
 
 namespace ps2x::perf
 {
-    extern std::atomic<uint64_t> latchWaitNs, latchWaitMaxNs, presentWaitNs; // gs_gpu_backend.cpp
+    extern std::atomic<uint64_t> latchWaitNs, latchWaitMaxNs, presentWaitNs, hostLockWaitMaxNs, hostLockHoldMaxNs; // gs_gpu_backend.cpp
+    extern std::atomic<uint64_t> loopWaitMaxNs, loopBeginMaxNs, loopReadMaxNs, loopPresentMaxNs; // ps2_runtime.cpp
 }
 
 namespace ps2x::options
@@ -683,12 +684,15 @@ namespace ps2x::options
             if (now - p.lastNs < 1'000'000'000ull)
                 return;
             const double seconds = static_cast<double>(now - p.lastNs) / 1.0e9;
-            char head[320];
-            std::snprintf(head, sizeof(head), "[perf] t=%.1f fps=%.1f speed=%.0f%% shown=%.1f gap=%.1fms missed=%llu gsWait=%.0fms(max %.1f) snapWait=%.0fms",
+            char head[400];
+            std::snprintf(head, sizeof(head), "[perf] t=%.1f fps=%.1f speed=%.0f%% shown=%.1f gap=%.1fms missed=%llu gsWait=%.0fms(max %.1f) snapWait=%.0fms loopMax(wait/begin/read/present)=%.1f/%.1f/%.1f/%.1fms lockMax(wait/hold)=%.1f/%.1fms",
                           static_cast<double>(now - p.startNs) / 1.0e9, p.flips / seconds,
                           (vsyncTick - p.lastVsync) / seconds / 59.94 * 100.0, p.presents / seconds, p.maxGapNs / 1.0e6,
                           static_cast<unsigned long long>(p.lateVsyncs), ps2x::perf::latchWaitNs.exchange(0u) / 1.0e6,
-                          ps2x::perf::latchWaitMaxNs.exchange(0u) / 1.0e6, ps2x::perf::presentWaitNs.exchange(0u) / 1.0e6);
+                          ps2x::perf::latchWaitMaxNs.exchange(0u) / 1.0e6, ps2x::perf::presentWaitNs.exchange(0u) / 1.0e6,
+                          ps2x::perf::loopWaitMaxNs.exchange(0u) / 1.0e6, ps2x::perf::loopBeginMaxNs.exchange(0u) / 1.0e6,
+                          ps2x::perf::loopReadMaxNs.exchange(0u) / 1.0e6, ps2x::perf::loopPresentMaxNs.exchange(0u) / 1.0e6,
+                          ps2x::perf::hostLockWaitMaxNs.exchange(0u) / 1.0e6, ps2x::perf::hostLockHoldMaxNs.exchange(0u) / 1.0e6);
             // Thread CPU times on a thread of their own: listing threads costs Windows milliseconds, which on this (the
             // window's) thread would delay a picture every second.
             static std::atomic<bool> s_sampling{false};

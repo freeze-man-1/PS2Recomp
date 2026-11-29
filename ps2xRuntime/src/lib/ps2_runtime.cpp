@@ -46,7 +46,22 @@ namespace ps2x::pacing
     std::condition_variable g_cv;
     std::atomic<uint64_t> g_vblanks{0u};
     std::atomic<bool> g_presentsFollowGame{false};
+}
 
+namespace ps2x::perf
+{
+    // Longest time in each part of the window's loop since the per-second log last read it (PS2X_PERF_LOG).
+    std::atomic<uint64_t> loopWaitMaxNs{0u}, loopBeginMaxNs{0u}, loopReadMaxNs{0u}, loopPresentMaxNs{0u};
+    static void noteMax(std::atomic<uint64_t> &slot, std::chrono::steady_clock::duration d)
+    {
+        const uint64_t ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
+        if (ns > slot.load(std::memory_order_relaxed))
+            slot.store(ns, std::memory_order_relaxed);
+    }
+}
+
+namespace ps2x::pacing
+{
     void noteVBlank() // EeScheduler, at every vertical blank
     {
         g_vblanks.fetch_add(1u, std::memory_order_release);
@@ -2792,6 +2807,7 @@ void PS2Runtime::run()
             const char *v = std::getenv("PS2X_PRESENT_FOLLOW");
             return !(v && v[0] == '0');
         }();
+        const auto loopT0 = std::chrono::steady_clock::now();
         if (s_followGame)
         {
             static uint64_t s_shownVblank = 0u;
@@ -2804,6 +2820,7 @@ void PS2Runtime::run()
             s_shownVblank = ps2x::pacing::g_vblanks.load(std::memory_order_acquire);
         }
         const auto stallT0 = std::chrono::steady_clock::now();
+        ps2x::perf::noteMax(ps2x::perf::loopWaitMaxNs, stallT0 - loopT0);
         ps2x::host::beginFrame();
         const auto stallT1 = std::chrono::steady_clock::now();
         uint32_t presentWidth = FB_WIDTH;
@@ -2833,6 +2850,12 @@ void PS2Runtime::run()
 #endif
         if (!presented)
             ps2x::host::presentFrame(frame, FB_WIDTH, FB_HEIGHT, presentWidth, presentHeight, overlay, this);
+        {
+            const auto loopEnd = std::chrono::steady_clock::now();
+            ps2x::perf::noteMax(ps2x::perf::loopBeginMaxNs, stallT1 - stallT0);
+            ps2x::perf::noteMax(ps2x::perf::loopReadMaxNs, stallT2 - stallT1);
+            ps2x::perf::noteMax(ps2x::perf::loopPresentMaxNs, loopEnd - stallT2);
+        }
 
         // PS2X_STALL_LOG=1: report every picture that took longer than 60 ms, and where the time went.
         static const bool s_stallLog = std::getenv("PS2X_STALL_LOG") != nullptr;

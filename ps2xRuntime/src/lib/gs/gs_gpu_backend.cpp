@@ -48,6 +48,17 @@ namespace ps2x::perf
     // Read by the per-second log (PS2X_PERF_LOG): time the game thread waited for the GS thread at a picture's end,
     // and time the window waited for a picture's snapshot.
     std::atomic<uint64_t> latchWaitNs{0u}, latchWaitMaxNs{0u}, presentWaitNs{0u};
+    // The window thread's wait for the backend mutex when it takes a picture, and its time holding it.
+    std::atomic<uint64_t> hostLockWaitMaxNs{0u}, hostLockHoldMaxNs{0u};
+}
+
+namespace
+{
+    inline void noteMaxNs(std::atomic<uint64_t> &slot, uint64_t ns)
+    {
+        if (ns > slot.load(std::memory_order_relaxed))
+            slot.store(ns, std::memory_order_relaxed);
+    }
 }
 
 namespace
@@ -5587,7 +5598,15 @@ namespace
 // local memory (after asking the producer to write GL-only tiles back).
 PresentationFrame GSGpuBackend::presentAuthoritative(const GSPresentationRequest &request)
 {
+    const uint64_t tWait = nowNs();
     std::unique_lock<std::mutex> lock(m_mutex);
+    const uint64_t tHeld = nowNs();
+    noteMaxNs(ps2x::perf::hostLockWaitMaxNs, tHeld - tWait);
+    struct HoldTimer
+    {
+        uint64_t t0;
+        ~HoldTimer() { noteMaxNs(ps2x::perf::hostLockHoldMaxNs, nowNs() - t0); }
+    } holdTimer{tHeld};
     Recorder &r = *m_rec;
     HostState &h = *m_host;
     if (h.workerFailed)
