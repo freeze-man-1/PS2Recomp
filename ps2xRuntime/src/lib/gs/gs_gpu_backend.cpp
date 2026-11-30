@@ -1836,6 +1836,8 @@ struct GSGpuBackend::Recorder
         int negative = 0;
         int outAlphaMode = 0;
         int pabeAlpha = -1;
+        // Cd + Cs * f (D = Cd at weight 1, a non-negative Cs term computed in the shader): an additive glow layer.
+        bool additive = false;
     };
 
     static GLenum factorFor(int k0, int k1, GLenum fa, GLenum oneMinusFa)
@@ -1907,6 +1909,7 @@ struct GSGpuBackend::Recorder
             r.eq = GL_FUNC_ADD; // -(..) - (..): always clamps to 0
             r.src = r.dst = GL_ZERO;
         }
+        r.additive = r.csMode != 0 && dC == 1 && dF == 0 && kF > 0 && r.eq == GL_FUNC_ADD;
         if (st.pabe)
         {
             ++stats.pabe;
@@ -2012,19 +2015,26 @@ struct GSGpuBackend::Recorder
         ds.ui[5][3] = ct16 ? 1 : 0;
         ds.ui[6][0] = blend.pabeAlpha;
         ds.ui[6][1] = blend.negative;
-        ds.ui[6][2] = (ct16 && !blend.enable) ? 1 : 0;
+        // An additive layer on a 16-bit target keeps the hardware's dither and 5-bit cut even with HIGHCOLOR: there
+        // the cut decides what the effect looks like. A glow made of many faint layers (the orb in the chapter 2
+        // cutscene: ~17 64x64 sprites at alpha 0x48, each adding a few levels) mostly vanishes below one 5-bit step
+        // and leaves a dotted, spiky haze; kept at 8 bits the layers pile up into a white burst over the scene.
+        // The cut applies to the Cs term, which the shader computes in full here (fixed function adds Cd * 1).
+        const bool exactLayer = ct16 && blend.additive;
+        ds.ui[6][2] = (ct16 && (!blend.enable || exactLayer)) ? 1 : 0;
         ds.ui[6][3] = 0;
         // On hardware the pattern builds up with every blended layer; a CRT hid that, a sharp screen does not.
         // Mode 1 still dithers a blended pixel whose result is just the source colour (an opaque overwrite, e.g.
         // characters drawn with alpha 0x80): without it their lit shading snaps in 8-level steps, and a changing
-        // light slides the step edges over them like a moving shadow. Translucent layers stay undithered.
-        const bool wantDither = ct16 && !g_highColor && (st.dthe & 1u) != 0u && g_dither != 0;
-        const bool dithered = wantDither && (g_dither == 2 || !blend.enable);
+        // light slides the step edges over them like a moving shadow. Translucent layers stay undithered, except
+        // additive ones: without the dither their 5-bit steps band into rings.
+        const bool wantDither = ct16 && (!g_highColor || exactLayer) && (st.dthe & 1u) != 0u && g_dither != 0;
+        const bool dithered = wantDither && (g_dither == 2 || !blend.enable || exactLayer);
         const bool ditherOpaque = wantDither && !dithered;
         ds.ui[9][0] = wantDither ? static_cast<int32_t>(static_cast<uint32_t>(st.dimx)) : 0;
         ds.ui[9][1] = wantDither ? static_cast<int32_t>(static_cast<uint32_t>(st.dimx >> 32u)) : 0;
         ds.ui[9][2] = dithered ? 1 : 0;
-        ds.ui[9][3] = (ditherOpaque ? 1 : 0) | (ct16 && g_highColor ? 2 : 0);
+        ds.ui[9][3] = (ditherOpaque ? 1 : 0) | (ct16 && g_highColor && !exactLayer ? 2 : 0);
         ds.uf[0][0] = blend.kC;
         ds.uf[0][1] = blend.kF;
         ds.uf[0][2] = blend.fix;
