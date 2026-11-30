@@ -54,6 +54,15 @@ namespace ps2x::perf
 
 namespace
 {
+    // The window thread takes the backend mutex once a picture; the GS thread takes it for every run of primitives.
+    // Windows' mutex is unfair: the GS thread took it back each time it let go and kept the window waiting 15-45 ms
+    // (a dropped picture) on a user's PC. The GS thread lets a waiting window go first.
+    std::atomic<int> g_hostWantsLock{0};
+    inline void yieldToHost()
+    {
+        while (g_hostWantsLock.load(std::memory_order_acquire) != 0)
+            std::this_thread::yield();
+    }
     inline void noteMaxNs(std::atomic<uint64_t> &slot, uint64_t ns)
     {
         if (ns > slot.load(std::memory_order_relaxed))
@@ -4794,6 +4803,7 @@ GsCommandThread *GSGpuBackend::queue() const
 
 void GSGpuBackend::serviceIdle()
 {
+    yieldToHost();
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_host->workerReady)
         serviceProducer();
@@ -5058,6 +5068,7 @@ void GSGpuBackend::latchPoint(const GSPresentationRequest &request)
 {
     if (GsCommandThread *q = queue())
         return q->latch(request);
+    yieldToHost();
     std::lock_guard<std::mutex> lock(m_mutex);
     HostState &h = *m_host;
     h.hasLatched = false;
@@ -5137,6 +5148,7 @@ void GSGpuBackend::SubmitRun(GSPrimitiveBatch &batch, const uint8_t *vertices, u
         }
         return;
     }
+    yieldToHost();
     const uint64_t tLockWait = statNs();
     std::lock_guard<std::mutex> lock(m_mutex);
     m_rec->stats.nsLockWait += statNs() - tLockWait;
@@ -5160,6 +5172,7 @@ void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
 {
     if (GsCommandThread *q = queue())
         return q->submit(batch);
+    yieldToHost();
     const uint64_t tLockWait = statNs();
     std::lock_guard<std::mutex> lock(m_mutex);
     m_rec->stats.nsLockWait += statNs() - tLockWait;
@@ -5189,6 +5202,7 @@ void GSGpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
 {
     if (GsCommandThread *q = queue())
         return q->loadClut(tex0, texclut);
+    yieldToHost();
     std::lock_guard<std::mutex> lock(m_mutex);
     serviceProducer();
     // Same load decision as GSLocalMemory::LoadClut.
@@ -5252,6 +5266,7 @@ void GSGpuBackend::BeginTransfer(const GSTransferCommand &command)
 {
     if (GsCommandThread *q = queue())
         return q->beginTransfer(command);
+    yieldToHost();
     const uint64_t tLockWait = nowNs();
     std::lock_guard<std::mutex> lock(m_mutex);
     m_rec->stats.nsLockWait += nowNs() - tLockWait;
@@ -5325,6 +5340,7 @@ void GSGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
     if (GsCommandThread *q = queue())
         return q->upload(data, sizeBytes);
+    yieldToHost();
     const uint64_t tLockWait = nowNs();
     std::lock_guard<std::mutex> lock(m_mutex);
     m_rec->stats.nsLockWait += nowNs() - tLockWait;
@@ -5342,6 +5358,7 @@ void GSGpuBackend::TextureFlush()
 {
     if (GsCommandThread *q = queue())
         return q->textureFlush();
+    yieldToHost();
     std::lock_guard<std::mutex> lock(m_mutex);
     m_mem.TextureFlush();
 }
@@ -5599,7 +5616,9 @@ namespace
 PresentationFrame GSGpuBackend::presentAuthoritative(const GSPresentationRequest &request)
 {
     const uint64_t tWait = nowNs();
+    g_hostWantsLock.fetch_add(1, std::memory_order_acq_rel);
     std::unique_lock<std::mutex> lock(m_mutex);
+    g_hostWantsLock.fetch_sub(1, std::memory_order_acq_rel);
     const uint64_t tHeld = nowNs();
     noteMaxNs(ps2x::perf::hostLockWaitMaxNs, tHeld - tWait);
     struct HoldTimer
