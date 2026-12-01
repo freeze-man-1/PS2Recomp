@@ -1974,6 +1974,11 @@ namespace ps2_stubs
         if (uint8_t *p = getMemPtr(rdram, addr))
             *reinterpret_cast<uint32_t *>(p) = value;
     }
+    static uint32_t mpegGuestRead32(uint8_t *rdram, uint32_t addr)
+    {
+        const uint8_t *p = getMemPtr(rdram, addr);
+        return p ? *reinterpret_cast<const uint32_t *>(p) : 0u;
+    }
     static void mpegGuestWrite64(uint8_t *rdram, uint32_t addr, uint64_t value)
     {
         if (uint8_t *p = getMemPtr(rdram, addr))
@@ -2064,13 +2069,24 @@ namespace ps2_stubs
 
     void sceMpegDelete(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        (void)rdram;
 
         const uint32_t mpegAddr = getRegU32(ctx, 4);
         {
             std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
             g_mpeg_stub_state.callbacksByMpeg.erase(mpegAddr);
             g_mpeg_stub_state.playbackByMpeg.erase(mpegAddr);
+        }
+        // sceMpegCreate took 0x600 bytes from the runtime heap (pointer at work+0x44); give them back, or every
+        // movie leaks them into the small runtime reserve.
+        if (rdram && mpegAddr != 0u)
+        {
+            const uint32_t work = mpegGuestRead32(rdram, mpegAddr + 0x40u);
+            const uint32_t block = work != 0u ? mpegGuestRead32(rdram, work + 0x44u) : 0u;
+            if (block != 0u)
+            {
+                runtime->guestFree(block);
+                mpegGuestWrite32(rdram, work + 0x44u, 0u);
+            }
         }
         runtime->eeScheduler().completeExternalWait(kMpegPictureWaitType, mpegAddr, KE_WAIT_DELETE);
         setReturnU32(ctx, 0u);

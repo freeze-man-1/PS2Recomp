@@ -1856,15 +1856,38 @@ uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
     return std::min(normalized, hardLimit);
 }
 
+namespace ps2x
+{
+    // Lowest address of the main thread's stack (SetupThread with stack -1), 0 until then. SetupHeap(base, -1)
+    // ends the game heap here, like the kernel ending it at the stack. Kept out of PS2Runtime so that its layout
+    // (seen by the recompiled code) does not change.
+    namespace
+    {
+        std::atomic<uint32_t> g_mainStackBottom{0u};
+    }
+    void setMainStackBottom(uint32_t bottom)
+    {
+        g_mainStackBottom.store(std::min(bottom, PS2_RAM_SIZE), std::memory_order_relaxed);
+    }
+    uint32_t mainStackBottom()
+    {
+        return g_mainStackBottom.load(std::memory_order_relaxed);
+    }
+}
+
 uint32_t PS2Runtime::clampGuestHeapLimit(uint32_t guestLimit) const
 {
-    const uint32_t hardLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
-    if (guestLimit == 0u || guestLimit > hardLimit)
+    const uint32_t defaultLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
+    if (guestLimit == 0u)
     {
-        return hardLimit;
+        return defaultLimit;
     }
-    return guestLimit;
+    // An explicit limit may go up to the main stack (the kernel's SetupHeap(base, -1) ends the heap there).
+    const uint32_t stackBottom = ps2x::mainStackBottom();
+    const uint32_t hardLimit = std::min(std::max(defaultLimit, stackBottom), PS2_RAM_SIZE);
+    return std::min(guestLimit, hardLimit);
 }
+
 
 void PS2Runtime::resetGuestHeapLocked(uint32_t guestBase, uint32_t guestLimit)
 {

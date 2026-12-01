@@ -1,6 +1,12 @@
 #include "Common.h"
 #include "System.h"
 
+namespace ps2x
+{
+    void setMainStackBottom(uint32_t bottom); // ps2_runtime.cpp
+    uint32_t mainStackBottom();
+}
+
 namespace ps2_syscalls
 {
     void GsSetCrt(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -524,6 +530,15 @@ namespace ps2_syscalls
         if (stack == 0xFFFFFFFFu)
         {
             initialStack = sp;
+            // SetupHeap(base, -1) ends the game heap at the bottom of this stack, or below the runtime's
+            // fixed pools (RPC packets, TLS, boot mode) when they sit under it.
+            const uint32_t stackBottom = sp > stackSize ? sp - stackSize : 0u;
+            if (stackBottom != 0u && stackBottom < kRuntimePoolEnd && sp > kRuntimePoolBase)
+            {
+                std::cerr << "[SetupThread] main stack 0x" << std::hex << stackBottom << "-0x" << sp
+                          << " overlaps the runtime pools at 0x" << kRuntimePoolBase << std::dec << std::endl;
+            }
+            ps2x::setMainStackBottom(std::min(stackBottom, kRuntimePoolBase));
             // The main stack grows down from `sp`; interrupt/callback stacks are carved from
             // the top of RAM downward and must stay above it (they used to walk into it once
             // more than (RAM_END - sp) / 16 KB of them existed, corrupting saved $ra values).
@@ -546,19 +561,24 @@ namespace ps2_syscalls
 
         const uint32_t heapBase = (heapBaseRaw + 0xFu) & ~0xFu;
 
-        // Silent Hill and other games often pass -1 (0xFFFFFFFF) to mean "rest of RAM".
+        // Silent Hill and other games often pass -1 (0xFFFFFFFF) to mean "rest of RAM". The kernel then ends
+        // the heap at the main thread's stack (SetupThread). Spectral Force Chronicle relies on that room: with
+        // the heap cut at 0x01F00000 (minus the runtime reserve) a 512 KB battle texture failed to load on tower
+        // floor 9 and the game walked a NULL texture dictionary.
         static constexpr uint32_t kDefaultGuestHeapEnd = 0x01F00000u;
-        uint32_t heapLimit = kDefaultGuestHeapEnd;
+        const uint32_t stackBottom = ps2x::mainStackBottom();
+        const uint32_t heapEnd = stackBottom > heapBase ? stackBottom : kDefaultGuestHeapEnd;
+        uint32_t heapLimit = heapEnd;
 
         if (heapSize != 0u && heapSize != 0xFFFFFFFFu)
         {
             const uint64_t candidate = static_cast<uint64_t>(heapBase) + static_cast<uint64_t>(heapSize);
-            heapLimit = static_cast<uint32_t>(std::min<uint64_t>(candidate, kDefaultGuestHeapEnd));
+            heapLimit = static_cast<uint32_t>(std::min<uint64_t>(candidate, heapEnd));
         }
 
         if (heapLimit <= heapBase)
         {
-            heapLimit = kDefaultGuestHeapEnd;
+            heapLimit = heapEnd;
         }
 
         if (runtime)

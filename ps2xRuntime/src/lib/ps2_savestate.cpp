@@ -560,12 +560,56 @@ struct PS2SaveStateAccess
         rt.m_cpuContext = cpu;
         {
             std::lock_guard lock(rt.m_guestHeapMutex);
+            // The heap split this boot chose (SetupHeap already ran when a state is loaded into a running game).
+            const bool curConfigured = rt.m_guestHeapConfigured;
+            const uint32_t curGuestBase = rt.m_guestHeapBase, curGuestLimit = rt.m_guestHeapLimit;
+            const uint32_t curReserve = rt.m_reservedRuntimeHeapBytes;
+            const uint32_t curGameBase = rt.m_gameHeapBase, curGameLimit = rt.m_gameHeapLimit;
+
             rt.m_guestHeapBlocks = std::move(blocks);
             uint32_t *dst[] = {&rt.m_guestHeapBase, &rt.m_guestHeapEnd, &rt.m_guestHeapLimit, &rt.m_guestHeapSuggestedBase,
                                &rt.m_reservedRuntimeHeapBytes, &rt.m_gameHeapBase, &rt.m_gameHeapLimit};
             for (size_t i = 0; i < 7; ++i)
                 *dst[i] = heap[i];
             rt.m_guestHeapConfigured = configured;
+
+            // States saved with another game heap end take this boot's split: the game's sbrk asks EndOfHeap every
+            // time, so it simply sees the new limit. Older states had a 4 MB runtime reserve below 0x01F00000 (game
+            // heap end 0x01B00000); states from the first stack-sized heap ended it at 0x01FC0000, over the
+            // runtime's RPC/TLS pools (now 0x01FD0000) - those games had not grown sbrk near the top. The old
+            // runtime region's blocks are dropped unless something long-lived (an EE invocation stack) sits in
+            // it, in which case the saved split is kept.
+            if (curConfigured && configured && rt.m_gameHeapBase == curGameBase && rt.m_gameHeapLimit != curGameLimit &&
+                curGuestBase >= curGameLimit)
+            {
+                const uint32_t oldLo = rt.m_gameHeapLimit, oldHi = rt.m_guestHeapLimit;
+                bool pinned = false;
+                for (const auto &[key, top] : rt.m_eeScheduler->m_invocationStackTops)
+                    pinned |= top >= oldLo && top < oldHi;
+                for (uint32_t top : rt.m_eeScheduler->m_freeInvocationStackTops)
+                    pinned |= top >= oldLo && top < oldHi;
+                size_t dropped = 0;
+                for (const auto &b : rt.m_guestHeapBlocks)
+                    dropped += b.free ? 0u : 1u;
+                if (pinned)
+                {
+                    std::cerr << "[savestate] kept the saved game heap end 0x" << std::hex << oldLo
+                              << " (an EE invocation stack lives in the old runtime region)" << std::dec << std::endl;
+                }
+                else
+                {
+                    rt.m_guestHeapBlocks.clear();
+                    rt.m_guestHeapBlocks.push_back({curGuestBase, curGuestLimit - curGuestBase, true});
+                    rt.m_guestHeapBase = curGuestBase;
+                    rt.m_guestHeapEnd = curGuestBase;
+                    rt.m_guestHeapLimit = curGuestLimit;
+                    rt.m_reservedRuntimeHeapBytes = curReserve;
+                    rt.m_gameHeapLimit = curGameLimit;
+                    std::cerr << "[savestate] game heap end 0x" << std::hex << oldLo << " -> 0x" << curGameLimit
+                              << ", runtime heap 0x" << curGuestBase << "-0x" << curGuestLimit << std::dec << " ("
+                              << dropped << " old runtime blocks dropped)" << std::endl;
+                }
+            }
         }
         {
             std::lock_guard lock(rt.m_asyncCallbackStackMutex);

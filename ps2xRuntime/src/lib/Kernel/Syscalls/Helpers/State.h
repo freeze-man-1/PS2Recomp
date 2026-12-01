@@ -243,21 +243,29 @@ inline std::filesystem::path g_cdrom_cwd;
 inline std::string g_ps2_cwd_device = "host0";
 
 static constexpr uint32_t kRpcPacketSize = 64;
-static constexpr uint32_t kRpcPacketPoolBase = 0x01F00000;
-static constexpr uint32_t kRpcPacketPoolBytes = 0x00010000;
+// Fixed runtime pools (SIF RPC packets/servers, TLS blocks, boot-mode table): 64 KB just below a main stack
+// that ends at 0x01FE0000 or higher. SetupThread caps the game heap at kRuntimePoolBase, so a game heap that
+// runs up to the main stack (SetupHeap(base, -1)) never reaches them. They used to sit at 0x01F00000, inside
+// Spectral Force Chronicle's heap once that grew to the stack: every RPC call then zeroed 64 bytes of game
+// memory and its story movies crashed in moviePss_copyToTwoAreas.
+static constexpr uint32_t kRuntimePoolBase = 0x01FD0000;
+static constexpr uint32_t kRuntimePoolEnd = 0x01FE0000;
+static constexpr uint32_t kRpcPacketPoolBase = kRuntimePoolBase;
+static constexpr uint32_t kRpcPacketPoolBytes = 0x00008000;
 static constexpr uint32_t kRpcPacketPoolCount = kRpcPacketPoolBytes / kRpcPacketSize;
-static constexpr uint32_t kRpcServerPoolBase = 0x01F10000;
-static constexpr uint32_t kRpcServerPoolBytes = 0x00010000;
+static constexpr uint32_t kRpcServerPoolBase = kRpcPacketPoolBase + kRpcPacketPoolBytes;
+static constexpr uint32_t kRpcServerPoolBytes = 0x00004000;
 static constexpr uint32_t kRpcServerStride = 0x80;
 static constexpr uint32_t kRpcServerPoolCount = kRpcServerPoolBytes / kRpcServerStride;
 
-static constexpr uint32_t kTlsPoolBase = 0x01F20000;
-static constexpr uint32_t kTlsPoolBytes = 0x00010000;
+static constexpr uint32_t kTlsPoolBase = kRpcServerPoolBase + kRpcServerPoolBytes;
+static constexpr uint32_t kTlsPoolBytes = 0x00003000;
 static constexpr uint32_t kTlsBlockSize = 0x100;
 static constexpr uint32_t kTlsPoolCount = kTlsPoolBytes / kTlsBlockSize;
 
-static constexpr uint32_t kBootModePoolBase = 0x01F30000;
+static constexpr uint32_t kBootModePoolBase = kTlsPoolBase + kTlsPoolBytes;
 static constexpr uint32_t kBootModePoolBytes = 0x00001000;
+static_assert(kBootModePoolBase + kBootModePoolBytes == kRuntimePoolEnd, "runtime pools must fill [kRuntimePoolBase, kRuntimePoolEnd)");
 
 static constexpr uint32_t kSifRpcModeNowait = 0x01;
 static constexpr uint32_t kSifRpcModeNoWbDc = 0x02;
