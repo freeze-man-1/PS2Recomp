@@ -300,6 +300,7 @@ namespace ps2x::settings
         put("PS2X_GS", s.get("display.renderer", "gpu"));
         put("PS2X_GS_SCALE", std::to_string(std::clamp(s.getInt("display.render_scale", 1), 1, 4)));
         put("PS2X_VSYNC", s.getBool("display.vsync", true) ? "1" : "0");
+        put("PS2X_WIDESCREEN", s.getBool("display.widescreen", false) ? "1" : "0");
         put("PS2X_LANG", s.get("game.language"));
         put("PS2X_LANG_DIR", s.get("paths.lang_dir"));
         put("PS2X_MC_DIR", s.get("paths.memcard_dir"));

@@ -103,6 +103,7 @@ namespace ps2x::options
         // Values the running game started with, to tell when a restart is needed.
         std::string g_startRenderer, g_startLanguage;
         int g_startScale = 1;
+        bool g_startWide = false;
 
         template <size_t N>
         int indexOf(const char *const (&ids)[N], const std::string &v, int fallback)
@@ -332,6 +333,15 @@ namespace ps2x::options
                 s.setInt("display.render_scale", scale);
                 g_dirty = true;
             }
+            bool wide = s.getBool("display.widescreen", false);
+            if (ImGui::Checkbox("Widescreen (16:9)", &wide))
+            {
+                s.setBool("display.widescreen", wide);
+                g_dirty = true;
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Wider 3D view; menus and text keep their 4:3 shape in the middle. Movies and 2D screens stay 4:3.\n"
+                                  "Best with an internal resolution of 2x or more.");
         }
 
         void drawAudio(Settings &s)
@@ -500,6 +510,8 @@ namespace ps2x::options
         const Settings &s = settings::global();
         g_startRenderer = std::getenv("PS2X_GS") ? std::getenv("PS2X_GS") : "cpu";
         g_startScale = std::getenv("PS2X_GS_SCALE") ? std::clamp(std::atoi(std::getenv("PS2X_GS_SCALE")), 1, 4) : 1;
+        g_startWide = std::getenv("PS2X_WIDESCREEN") && std::strcmp(std::getenv("PS2X_WIDESCREEN"), "0") != 0 &&
+                      *std::getenv("PS2X_WIDESCREEN") != '\0';
         g_startLanguage = currentLanguage();
         applyAll(s);
     }
@@ -830,6 +842,7 @@ namespace ps2x::options
 
             const bool restart = s.get("display.renderer", "gpu") != g_startRenderer ||
                                  (g_startRenderer == "gpu" && std::clamp(s.getInt("display.render_scale", 1), 1, 4) != g_startScale) ||
+                                 s.getBool("display.widescreen", false) != g_startWide ||
                                  s.get("game.language", g_startLanguage) != g_startLanguage;
             ImGui::Separator();
             if (restart)

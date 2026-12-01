@@ -1,6 +1,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_stream.h"
+#include "runtime/gs/gs_widescreen.h"
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
 #include <atomic>
@@ -561,6 +562,8 @@ void GS::latchHostPresentationFrame()
     const bool hasFrame = static_cast<bool>(frame);
     const uint32_t displayFbp = frame.displayFbp;
     const uint32_t sourceFbp = frame.sourceFbp;
+    if (hasFrame)
+        ps2x::widescreen::endFrame(displayFbp, sourceFbp);
     const uint32_t width = frame.width;
     const uint32_t height = frame.height;
     const bool usedPreferred = frame.usedPreferred;
@@ -1565,6 +1568,169 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     recordRegisterDebugEventUnlocked(regAddr, value);
 }
 
+
+namespace ps2x::widescreen
+{
+    namespace
+    {
+        thread_local bool t_kick3D = false;
+        std::atomic<uint32_t> g_3dPrims{0u};
+        std::atomic<bool> g_squeezing{false};
+        std::atomic<bool> g_presentWide{false};
+        std::atomic<uint32_t> g_quietFrames{0u};
+        // The last four distinct frame buffers the window showed (FBP, 0xFFFF = none), 16 bits each.
+        std::atomic<uint64_t> g_displayFbps{~0ull};
+        // A frame without 3D is shown at 4:3 only after this many such frames in a row, so a menu opening over a
+        // battle or a fade between two 3D scenes does not flip the picture's shape for a frame or two.
+        constexpr uint32_t kQuietFramesForNarrow = 8u;
+        constexpr uint32_t kDisplayFbw = 10u; // 640 pixels
+        constexpr float kDisplayWidth = 640.0f;
+        constexpr float kDisplayHeight = 512.0f;
+        constexpr float kPictureHeight = 448.0f; // the game's display height (DISPLAY DH)
+        // PS2X_WIDESCREEN_LOG=1: once a second, what the frontend saw (3D primitives, 2D ones by outcome).
+        std::atomic<uint32_t> g_stat2D{0u}, g_statSqueezed{0u}, g_statOtherFbw{0u}, g_statOtherFbp{0u}, g_statFull{0u};
+        bool logEnabled()
+        {
+            static const bool on = std::getenv("PS2X_WIDESCREEN_LOG") != nullptr;
+            return on;
+        }
+
+        bool isDisplayFbp(uint32_t fbp)
+        {
+            const uint64_t set = g_displayFbps.load(std::memory_order_relaxed);
+            for (int i = 0; i < 4; ++i)
+                if (((set >> (16 * i)) & 0xFFFFu) == fbp)
+                    return true;
+            return false;
+        }
+
+        void rememberDisplayFbp(uint32_t fbp)
+        {
+            if (fbp > 0x1FFu || isDisplayFbp(fbp))
+                return;
+            const uint64_t set = g_displayFbps.load(std::memory_order_relaxed);
+            g_displayFbps.store((set << 16) | fbp, std::memory_order_relaxed);
+        }
+    }
+
+    bool enabled()
+    {
+        static const bool on = []
+        {
+            const char *v = std::getenv("PS2X_WIDESCREEN");
+            return v && *v && std::strcmp(v, "0") != 0;
+        }();
+        return on;
+    }
+
+    void setKick3D(bool is3D) { t_kick3D = is3D; }
+    bool kick3D() { return t_kick3D; }
+    bool squeezing() { return g_squeezing.load(std::memory_order_relaxed); }
+    bool presentWide() { return g_presentWide.load(std::memory_order_relaxed); }
+
+    void endFrame(uint32_t displayFbp, uint32_t sourceFbp)
+    {
+        if (!enabled())
+            return;
+        rememberDisplayFbp(displayFbp);
+        rememberDisplayFbp(sourceFbp);
+        static uint32_t s_frames = 0u, s_3d = 0u;
+        if (logEnabled())
+        {
+            s_3d += g_3dPrims.load(std::memory_order_relaxed);
+            if (++s_frames % 10u == 0u)
+            {
+                std::fprintf(stderr, "[widescreen] 10 latches: 3d=%u 2d=%u squeezed=%u fullwidth=%u otherFbw=%u otherFbp=%u "
+                                     "squeezing=%d fbps=%016llx\n",
+                             s_3d, g_stat2D.exchange(0u), g_statSqueezed.exchange(0u), g_statFull.exchange(0u),
+                             g_statOtherFbw.exchange(0u), g_statOtherFbp.exchange(0u), g_squeezing.load() ? 1 : 0,
+                             static_cast<unsigned long long>(g_displayFbps.load()));
+                s_3d = 0u;
+            }
+        }
+        // The latched frame was drawn under the current squeeze setting: show it in that shape, then decide the next.
+        g_presentWide.store(g_squeezing.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        if (g_3dPrims.exchange(0u, std::memory_order_relaxed) != 0u)
+        {
+            g_quietFrames.store(0u, std::memory_order_relaxed);
+            g_squeezing.store(true, std::memory_order_relaxed);
+        }
+        else if (g_quietFrames.fetch_add(1u, std::memory_order_relaxed) + 1u >= kQuietFramesForNarrow)
+        {
+            g_squeezing.store(false, std::memory_order_relaxed);
+        }
+    }
+
+    // A primitive about to be drawn with context c: returns true and fills out[] when its x coordinates change.
+    bool squeeze2D(const GSContext &c, const GSVertex *in, int n, GSVertex *out)
+    {
+        if (!enabled())
+            return false;
+        if (c.frame.fbw != kDisplayFbw)
+        {
+            if (logEnabled())
+                g_statOtherFbw.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        if (t_kick3D)
+        {
+            g_3dPrims.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        if (logEnabled())
+            g_stat2D.fetch_add(1u, std::memory_order_relaxed);
+        if (!isDisplayFbp(c.frame.fbp))
+        {
+            if (logEnabled())
+                g_statOtherFbp.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        if (!g_squeezing.load(std::memory_order_relaxed))
+            return false;
+        static const bool s_noSqueeze = [] { const char *e = std::getenv("PS2X_WIDESCREEN_SQUEEZE"); return e && e[0] == '0'; }();
+        if (s_noSqueeze)
+            return false;
+        const float ox = static_cast<float>(c.xyoffset.ofx) / 16.0f;
+        const float oy = static_cast<float>(c.xyoffset.ofy) / 16.0f;
+        float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f;
+        for (int i = 0; i < n; ++i)
+        {
+            minX = std::min(minX, in[i].x - ox);
+            maxX = std::max(maxX, in[i].x - ox);
+            minY = std::min(minY, in[i].y - oy);
+            maxY = std::max(maxY, in[i].y - oy);
+        }
+        // Whole-width draws (clears, fades, full-screen copies and backgrounds), whole-height draws (full-screen passes
+        // drawn as 32-pixel columns, e.g. the battle map's unit compositing: squeezed, units in the side strips went
+        // black) and anything below the picture.
+        if ((minX <= 4.0f && maxX >= kDisplayWidth - 4.0f) || (minY <= 4.0f && maxY >= kPictureHeight - 4.0f) ||
+            maxY > kDisplayHeight)
+        {
+            if (logEnabled())
+                g_statFull.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        if (logEnabled())
+            g_statSqueezed.fetch_add(1u, std::memory_order_relaxed);
+        static const bool s_trace = std::getenv("PS2X_WIDESCREEN_TRACE") != nullptr;
+        if (s_trace && maxX > 0.875f * kDisplayWidth)
+        {
+            static std::atomic<uint32_t> s_n{0u};
+            if (s_n.fetch_add(1u) < 400u)
+                std::fprintf(stderr, "[widescreen] squeezed n=%d fbp=%u x=%.1f..%.1f y=%.1f..%.1f z=%.0f rgba=%u,%u,%u,%u\n", n,
+                             c.frame.fbp, minX, maxX, minY, maxY, in[0].z, in[0].r, in[0].g, in[0].b, in[0].a);
+        }
+        constexpr float cx = kDisplayWidth * 0.5f;
+        for (int i = 0; i < n; ++i)
+        {
+            out[i] = in[i];
+            const float x = cx + (in[i].x - ox - cx) * kSqueeze + ox;
+            out[i].x = std::round(x * 16.0f) / 16.0f; // GS 12.4 positions
+        }
+        return true;
+    }
+}
+
 void GS::vertexKick(bool drawing)
 {
     ++m_vtxCount;
@@ -1613,6 +1779,12 @@ void GS::vertexKick(bool drawing)
     if (m_vtxCount < needed)
         return;
 
+    // Widescreen: 2D is drawn squeezed (see gs_widescreen.h). The queue keeps the game's own positions, since strips
+    // and fans reuse them; only the copies handed to the backend change.
+    GSVertex squeezed[3];
+    const bool squeeze = drawing && m_backend && ps2x::widescreen::enabled() &&
+                         ps2x::widescreen::squeeze2D(m_ctx[m_prim.ctxt ? 1 : 0], m_vtxQueue, std::min(needed, 3), squeezed);
+
     if (drawing && m_backend && needed == 3 && m_runsEnabled && m_debugHistoryPaused &&
         (m_prim.type == GS_PRIM_TRIANGLE || m_prim.type == GS_PRIM_TRISTRIP || m_prim.type == GS_PRIM_TRIFAN))
     {
@@ -1623,7 +1795,8 @@ void GS::vertexKick(bool drawing)
             if (m_hasPreferredDisplaySource && m_runState.context.frame.fbp == m_preferredDisplayDestFbp)
                 m_hasPreferredDisplaySource = false;
         }
-        m_run.insert(m_run.end(), m_vtxQueue, m_vtxQueue + 3);
+        const GSVertex *tri = squeeze ? squeezed : m_vtxQueue;
+        m_run.insert(m_run.end(), tri, tri + 3);
         if (m_run.size() >= kMaxRunTriangles * 3u)
             flushTriangleRun();
     }
@@ -1631,6 +1804,9 @@ void GS::vertexKick(bool drawing)
     {
         flushTriangleRun();
         GSPrimitiveBatch batch = buildDrawBatch(needed);
+        if (squeeze)
+            for (int i = 0; i < batch.vertexCount; ++i)
+                batch.vertices[static_cast<size_t>(i)] = squeezed[i];
         updatePreferredDisplaySourceForDraw(batch);
         m_backend->Submit(batch);
         recordDrawDebugEventUnlocked(needed);

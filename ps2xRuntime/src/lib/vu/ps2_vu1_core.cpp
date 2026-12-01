@@ -1,6 +1,7 @@
 #include "runtime/ps2_vu1.h"
 #include "runtime/gs/ps2_gif_arbiter.h"
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/gs/gs_widescreen.h"
 #include "runtime/ps2_memory.h"
 #include "ps2_vu1_detail.h"
 #include "ps2_vu1_native.h"
@@ -61,6 +62,25 @@ namespace
     bool s_interpretOnly = false; // a verify run needs the interpreter itself, not a translated program
     uint32_t (*s_kickPath1)(void *owner, uint32_t qwordAddress) = nullptr;
 
+    // Whether the VU1 program running now draws 3D: a translated RenderWare program (programs/program_list.inc) other
+    // than im2d* and nullStub. Hand ports (sprite_triangles) and unknown programs count as 2D. Widescreen squeezes 2D.
+    bool s_program3D = false;
+    bool drawsIn3D(const char *name)
+    {
+        return name && std::strncmp(name, "im2d", 4) != 0 && std::strcmp(name, "nullStub") != 0;
+    }
+    void noteProgram(const char *name, bool is3D)
+    {
+        s_program3D = is3D;
+        if (ps2x::widescreen::enabled() && std::getenv("PS2X_WIDESCREEN_LOG"))
+        {
+            static std::map<std::string, int> s_seen;
+            const std::string key = name ? name : "(unknown)";
+            if (s_seen[key]++ == 0)
+                std::fprintf(stderr, "[widescreen] VU1 program %s: %s\n", key.c_str(), is3D ? "3D" : "2D");
+        }
+    }
+
     void submitPath1(PS2Memory *memory, GS *gs, const uint8_t *data, uint32_t bytes)
     {
         if (s_kickCapture)
@@ -69,10 +89,12 @@ namespace
             if (!s_kickCapture->submit)
                 return;
         }
+        ps2x::widescreen::setKick3D(s_program3D);
         if (memory)
             memory->submitGifPacket(GifPathId::Path1, data, bytes);
         else if (gs)
             gs->processGIFPacket(data, bytes);
+        ps2x::widescreen::setKick3D(false);
     }
 
     // PS2X_VU1_DUMP=file: raw record of the first runs of every program, for ps2x_vu1check. 16 KB of micro memory, then
@@ -1765,7 +1787,10 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
             : nullptr;
     const bool log = m_unit == Unit::VU1 && memory && ps2x::vu1::logEnabled();
     if (m_unit == Unit::VU1)
+    {
+        noteProgram(program ? program->name : nullptr, false); // run() below names a translated program
         dumpRun("S", vuCode, vuData, m_state, m_state.pc, top, itop);
+    }
     const uint32_t entryPc = m_state.pc;
     const uint64_t entryCycle = m_cycle;
     std::chrono::steady_clock::time_point start{};
@@ -1948,6 +1973,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
             ps2x::vu1::findAuto(vuCode, codeSize, memory->getVU1CodeGeneration(), m_state.pc);
         if (program)
         {
+            noteProgram(program->name, drawsIn3D(program->name));
             // PS2X_VU1_VERIFY=1 checks every program, =<name> only that one.
             static const char *const verifyOnly = std::getenv("PS2X_VU1_VERIFY");
             const bool verify = ps2x::vu1::verifyEnabled() &&

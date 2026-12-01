@@ -4,6 +4,7 @@
 // renders into as well. Input is snapshotted into atomics once per host frame so the guest
 // GameThread can query it without touching SDL concurrently with event processing.
 #include <cstdlib>
+#include "runtime/gs/gs_widescreen.h"
 #include "ps2_host_backend.h"
 #include "host_sdl3_internal.h"
 #include "runtime/ps2_savestate.h"
@@ -516,7 +517,9 @@ void main()
             int dstH = outH;
             if (g_scaling != Scaling::Stretch)
             {
-                const float aspect = g_scaling == Scaling::Source ? srcW / srcH : 4.0f / 3.0f;
+                // Widescreen frames (gs_widescreen.h) hold a 16:9 picture squeezed into the 4:3 frame.
+                const float wide = ps2x::widescreen::presentWide() ? 4.0f / 3.0f : 1.0f;
+                const float aspect = (g_scaling == Scaling::Source ? srcW / srcH : 4.0f / 3.0f) * wide;
                 float h = std::min(static_cast<float>(outH), static_cast<float>(outW) / aspect);
                 if (g_scaling == Scaling::Integer43)
                 {

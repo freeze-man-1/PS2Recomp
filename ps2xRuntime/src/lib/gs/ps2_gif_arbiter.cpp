@@ -1,4 +1,5 @@
 #include "runtime/gs/ps2_gif_arbiter.h"
+#include "runtime/gs/gs_widescreen.h"
 #include <algorithm>
 #include <cstring>
 
@@ -51,14 +52,18 @@ void GifArbiter::drain()
                          return pathPriority(a.pathId) < pathPriority(b.pathId);
                      });
 
+    // Only the PATH1 packet being submitted now can be 3D (widescreen); queued PATH2/PATH3 packets drained with it are not.
+    const bool kick3D = ps2x::widescreen::kick3D();
     for (size_t i = 0; i < m_queue.size(); ++i)
     {
         auto &pkt = m_queue[i];
         if (!pkt.data.empty())
         {
+            ps2x::widescreen::setKick3D(kick3D && pkt.pathId == GifPathId::Path1);
             m_processFn(pkt.data.data(), static_cast<uint32_t>(pkt.data.size()));
         }
     }
+    ps2x::widescreen::setKick3D(kick3D);
     m_queue.clear();
 }
 

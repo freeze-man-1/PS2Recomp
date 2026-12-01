@@ -1,0 +1,38 @@
+#pragma once
+// Widescreen (16:9) presentation, PS2X_WIDESCREEN=1 (settings: display.widescreen). Default off.
+//
+// The game widens its own 3D camera (Hor+, a game override scales the camera's horizontal view window by 4/3), so
+// its 3D picture arrives squeezed into the 640-pixel frame. The window then shows frames that contain 3D at 16:9,
+// which un-squeezes the 3D. 2D drawn into the same frame (menus, bars, dialogue, portraits) would be stretched by the
+// same 4/3, so the GS frontend squeezes it by 3/4 around the frame's centre first; it then appears at its 4:3 size,
+// in the middle of the picture. A primitive is 3D when a 3D VU1 program kicked it (not the im2d* programs, not PATH2
+// or PATH3). 2D that covers the whole frame width or the whole picture height (clears, fades, backgrounds, and
+// full-screen passes drawn as 32-pixel columns, such as the battle map's unit pass) is left alone. Frames without any 3D (FMVs, title, full-screen menus) stay 4:3 and are pillarboxed.
+//
+// Debug: PS2X_WIDESCREEN_LOG=1 (camera, program tags, counts), PS2X_WIDESCREEN_TRACE=1 (squeezed draws reaching the
+// right eighth of the frame), PS2X_WIDESCREEN_SQUEEZE=0 (no 2D squeeze).
+//
+// This header is private to the runtime library (the recompiled runner never includes it).
+#include <cstdint>
+
+namespace ps2x::widescreen
+{
+    // PS2X_WIDESCREEN set to anything but "0" or empty.
+    bool enabled();
+
+    // Set by submitPath1 while a 3D VU1 program's PATH1 packet is processed (game thread only).
+    void setKick3D(bool is3D);
+    bool kick3D();
+
+    // Whether 2D drawn now is squeezed (the current frame is a widescreen frame).
+    bool squeezing();
+
+    // Whether the frame most recently latched for the window should be shown at 16:9.
+    bool presentWide();
+
+    // Called once per latched frame by the GS frontend with the buffers it showed: updates the two flags above.
+    void endFrame(uint32_t displayFbp, uint32_t sourceFbp);
+
+    // Horizontal factor 2D is squeezed by (3/4) and the 3D view is widened by (4/3).
+    constexpr float kSqueeze = 0.75f;
+}
