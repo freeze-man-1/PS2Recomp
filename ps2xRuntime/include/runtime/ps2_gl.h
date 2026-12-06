@@ -33,6 +33,7 @@
     X(glBufferSubData, PFNGLBUFFERSUBDATAPROC) \
     X(glCheckFramebufferStatus, PFNGLCHECKFRAMEBUFFERSTATUSPROC) \
     X(glClear, PFNGLCLEARPROC) \
+    X(glClearBufferfv, PFNGLCLEARBUFFERFVPROC) \
     X(glClearColor, PFNGLCLEARCOLORPROC) \
     X(glColorMask, PFNGLCOLORMASKPROC) \
     X(glCompileShader, PFNGLCOMPILESHADERPROC) \
@@ -86,6 +87,7 @@
     X(glTexSubImage2D, PFNGLTEXSUBIMAGE2DPROC) \
     X(glUniform1f, PFNGLUNIFORM1FPROC) \
     X(glUniform1i, PFNGLUNIFORM1IPROC) \
+    X(glUniform2f, PFNGLUNIFORM2FPROC) \
     X(glUniform2i, PFNGLUNIFORM2IPROC) \
     X(glUniform4f, PFNGLUNIFORM4FPROC) \
     X(glUniform4fv, PFNGLUNIFORM4FVPROC) \
@@ -119,6 +121,7 @@ PS2X_GL_FUNCTIONS(PS2X_GL_DECLARE)
 #define glBufferSubData ps2x_glBufferSubData
 #define glCheckFramebufferStatus ps2x_glCheckFramebufferStatus
 #define glClear ps2x_glClear
+#define glClearBufferfv ps2x_glClearBufferfv
 #define glClearColor ps2x_glClearColor
 #define glColorMask ps2x_glColorMask
 #define glCompileShader ps2x_glCompileShader
@@ -172,6 +175,7 @@ PS2X_GL_FUNCTIONS(PS2X_GL_DECLARE)
 #define glTexSubImage2D ps2x_glTexSubImage2D
 #define glUniform1f ps2x_glUniform1f
 #define glUniform1i ps2x_glUniform1i
+#define glUniform2f ps2x_glUniform2f
 #define glUniform2i ps2x_glUniform2i
 #define glUniform4f ps2x_glUniform4f
 #define glUniform4fv ps2x_glUniform4fv
