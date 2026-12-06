@@ -121,6 +121,7 @@ namespace ps2x::host
         float g_deadzone = 0.15f;
         bool g_inputBlocked = false;
         bool g_optionsHotkey = false;
+        bool g_fastForwardPressed = false;
         bool g_leaveFullscreen = false; // Escape pressed in fullscreen
         bool g_escapeHeld = false;      // ... and still down: kept from the pad
         Scaling g_scaling = Scaling::Aspect43;
@@ -903,6 +904,8 @@ void main()
                 captureEvent(event);
                 if (event.key.scancode == SDL_SCANCODE_F10 && !event.key.repeat)
                     g_optionsHotkey = true;
+                if (event.key.scancode == SDL_SCANCODE_GRAVE && !event.key.repeat)
+                    g_fastForwardPressed = true;
                 if (event.key.scancode == SDL_SCANCODE_ESCAPE && !event.key.repeat && g_window &&
                     (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN) != 0u)
                     g_leaveFullscreen = g_escapeHeld = true;
@@ -1253,6 +1256,19 @@ void main()
     {
         const bool pressed = g_optionsHotkey;
         g_optionsHotkey = false;
+        return pressed;
+    }
+
+    bool fastForwardKeyDown()
+    {
+        const bool *keys = SDL_GetKeyboardState(nullptr);
+        return keys && keys[SDL_SCANCODE_GRAVE];
+    }
+
+    bool fastForwardKeyPressed()
+    {
+        const bool pressed = g_fastForwardPressed;
+        g_fastForwardPressed = false;
         return pressed;
     }
 

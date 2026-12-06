@@ -10,6 +10,7 @@ namespace ps2x::pacing
 {
     void noteVBlank(); // ps2_runtime.cpp: lets the window present the new picture
 }
+#include "runtime/ps2_pacing.h"
 
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
@@ -61,6 +62,14 @@ namespace
         const uint64_t remainingCycles = cycles % EeScheduler::kEeClockHz;
         const uint64_t remainingNanoseconds = (remainingCycles * kNanosecondsPerSecond + EeScheduler::kEeClockHz - 1u) / EeScheduler::kEeClockHz;
         return std::chrono::seconds(wholeSeconds) + std::chrono::nanoseconds(remainingNanoseconds);
+    }
+
+    // Host time for a stretch of guest time: shorter while fast-forward is on. Guest cycle counts never change, so
+    // the game sees the same timing and only the host clock runs ahead.
+    template <typename Duration>
+    std::chrono::nanoseconds hostTime(Duration d)
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(d) / ps2x::pacing::gameSpeed();
     }
 
     constexpr uint64_t kVBlankPeriodCycles = microsecondsToEeCycles(16667u);
@@ -160,7 +169,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_threads.emplace(main.id, std::move(main));
     m_readyQueues[0].push_back(kMainThreadId);
     scheduleEvent(m_eeCycle + kVBlankPeriodCycles,
-                  std::chrono::steady_clock::now() + kVBlankPeriod,
+                  std::chrono::steady_clock::now() + hostTime(kVBlankPeriod),
                   EeEvent{EeEventType::VBlankStart, 0, 0});
     publishSnapshot();
 }
@@ -1110,7 +1119,7 @@ int EeScheduler::setAlarm(uint16_t ticks,
     m_alarms.emplace(id, EeAlarm{id, ticks, handler, argument, gp, sp});
     const uint64_t tickCount = ticks == 0u ? 1u : static_cast<uint64_t>(ticks);
     scheduleEvent(m_eeCycle + tickCount * kAlarmTickCycles,
-                  std::chrono::steady_clock::now() + std::chrono::microseconds(tickCount * kAlarmTickMicroseconds),
+                  std::chrono::steady_clock::now() + hostTime(std::chrono::microseconds(tickCount * kAlarmTickMicroseconds)),
                   EeEvent{EeEventType::Alarm, static_cast<uint32_t>(id), 0});
     return id;
 }
@@ -1904,12 +1913,13 @@ void EeScheduler::processDueDeadlines()
             if (scheduled.event.type == EeEventType::VBlankStart)
             {
                 // Time lost to a slow stretch is dropped: repaying it would run the game too fast afterwards.
-                const auto paceBase = std::max(scheduled.hostDeadline, std::chrono::steady_clock::now() - 3 * kVBlankPeriod);
+                const auto period = hostTime(kVBlankPeriod);
+                const auto paceBase = std::max(scheduled.hostDeadline, std::chrono::steady_clock::now() - 3 * period);
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
-                              paceBase + kVBlankDuration,
+                              paceBase + hostTime(kVBlankDuration),
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
                 scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
-                              paceBase + kVBlankPeriod,
+                              paceBase + period,
                               EeEvent{EeEventType::VBlankStart, 0, 0});
             }
             processEvent(scheduled.event);
@@ -2097,7 +2107,7 @@ void EeScheduler::waitForEvent()
     }
     if (hasTimerDeadline)
     {
-        const auto timerHostDeadline = std::chrono::steady_clock::now() + eeCyclesToHostDuration(timerCycles);
+        const auto timerHostDeadline = std::chrono::steady_clock::now() + hostTime(eeCyclesToHostDuration(timerCycles));
         // Which comes first is a question of guest time. Comparing host deadlines (the event's was set when it was
         // scheduled, the timer's just now) let a late host skip a timer interrupt past a vblank; deterministic runs
         // compare cycles.

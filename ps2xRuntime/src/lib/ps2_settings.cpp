@@ -6,12 +6,20 @@
 #include <sstream>
 #include <system_error>
 
+#include <cstdio>
+#include <string>
+#include <vector>
+
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#elif defined(__APPLE__)
+#include <process.h>
+#else
+#include <unistd.h>
+#if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #include <climits>
+#endif
 #endif
 
 namespace ps2x::settings
@@ -289,17 +297,98 @@ namespace ps2x::settings
         return std::string(u.begin(), u.end());
     }
 
+    namespace
+    {
+        std::vector<std::string> g_launchArgs;  // argv as main() got it
+        std::vector<std::string> g_setFromFile; // variables applyToEnvironment() set
+    }
+
+    void rememberLaunch(int argc, char *argv[])
+    {
+        g_launchArgs.assign(argv, argv + argc);
+    }
+
+    bool canRestart()
+    {
+        return !g_launchArgs.empty();
+    }
+
+    void restartProcess()
+    {
+        if (g_launchArgs.empty())
+            return;
+        saveGlobal();
+        for (const std::string &name : g_setFromFile)
+        {
+#if defined(_WIN32)
+            _putenv_s(name.c_str(), "");
+#else
+            ::unsetenv(name.c_str());
+#endif
+        }
+        std::fprintf(stderr, "[options] restarting with the saved settings\n");
+        std::fflush(stdout);
+        std::fflush(stderr);
+#if defined(_WIN32)
+        wchar_t exe[MAX_PATH * 4];
+        const DWORD n = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+        if (n == 0 || n >= std::size(exe))
+            return;
+        // A new process with the same command line (arguments quoted), then this one ends.
+        std::wstring cmd = L"\"" + std::wstring(exe) + L"\"";
+        for (size_t i = 1; i < g_launchArgs.size(); ++i)
+        {
+            const std::wstring a = pathFromUtf8(g_launchArgs[i]).wstring();
+            cmd += L" \"" + a + L"\"";
+        }
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(exe, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
+            return;
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        std::_Exit(0);
+#else
+        std::vector<char *> args;
+        for (std::string &a : g_launchArgs)
+            args.push_back(a.data());
+        args.push_back(nullptr);
+        // The window, audio and GL device files must not stay open in the new program.
+        for (int fd = 3; fd < 1024; ++fd)
+            ::close(fd);
+#if defined(__APPLE__)
+        char exe[PATH_MAX * 2];
+        uint32_t size = sizeof(exe);
+        if (_NSGetExecutablePath(exe, &size) == 0)
+            ::execv(exe, args.data());
+#else
+        ::execv("/proc/self/exe", args.data());
+#endif
+        std::fprintf(stderr, "[options] restart failed\n");
+        std::_Exit(1); // the files are closed: this process cannot go on
+#endif
+    }
+
     void applyToEnvironment(const Settings &s)
     {
         auto put = [](const char *name, const std::string &value)
         {
             const char *cur = std::getenv(name);
             if ((!cur || !*cur) && !value.empty())
+            {
                 setEnv(name, value);
+                g_setFromFile.emplace_back(name);
+            }
         };
         put("PS2X_GS", s.get("display.renderer", "gpu"));
         put("PS2X_GS_SCALE", std::to_string(std::clamp(s.getInt("display.render_scale", 1), 1, 4)));
         put("PS2X_VSYNC", s.getBool("display.vsync", true) ? "1" : "0");
+        {
+            const std::string fog = s.get("display.fog_quality", "auto");
+            put("PS2X_GS_LAYER_DITHER", fog == "high" ? "1" : fog == "low" ? "0" : "auto");
+            put("PS2X_GS_FOG_LOWRES", fog == "low" ? "1" : "0");
+        }
         put("PS2X_WIDESCREEN", s.getBool("display.widescreen", false) ? "1" : "0");
         put("PS2X_LANG", s.get("game.language"));
         put("PS2X_LANG_DIR", s.get("paths.lang_dir"));

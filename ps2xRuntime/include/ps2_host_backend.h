@@ -215,6 +215,9 @@ namespace ps2x::host
     void setGameInputBlocked(bool blocked);
     // True once per press of the options hotkey (F10, or the gamepad's Guide button). Host thread only.
     bool optionsHotkeyPressed();
+    // The fast-forward key (` , the key left of 1): held now, and true once per press. Host thread only.
+    bool fastForwardKeyDown();
+    bool fastForwardKeyPressed();
     // True once per Escape press while the window is fullscreen. That press is kept from the game (no Circle).
     bool leaveFullscreenPressed();
     // A message box for errors a player must see (no console on Windows). Works before initWindow().

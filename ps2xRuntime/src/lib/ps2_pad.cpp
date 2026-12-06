@@ -1,7 +1,9 @@
 #include "runtime/ps2_pad.h"
 #include "ps2_host_backend.h"
 #include "runtime/ps2_movie.h"
+#include "runtime/ps2_pacing.h"
 #include <cstring>
+#include <cstdlib>
 
 namespace
 {
@@ -156,5 +158,10 @@ bool PSPadBackend::readLiveState(int /*port*/, int /*slot*/, uint8_t *data, size
 
     data[2] = static_cast<uint8_t>(btns & 0xFF);
     data[3] = static_cast<uint8_t>(btns >> 8);
+    bool held = btns != 0xFFFFu;
+    for (int i = 4; i < 8; ++i)
+        held = held || std::abs(static_cast<int>(data[i]) - 128) > 48;
+    if (held)
+        ps2x::pacing::noteGameInput();
     return true;
 }

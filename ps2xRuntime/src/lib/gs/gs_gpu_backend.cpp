@@ -643,6 +643,13 @@ namespace
     int g_traceBudget = 0;
     bool trace() { return g_traceBudget > 0 && g_traceBudget-- > 0; }
     int g_dither = 1; // PS2X_GS_DITHER: 0 off, 1 opaque draws only, 2 every draw (exact)
+    // PS2X_GS_LAYER_DITHER (options: Fog and glow quality): dither on additive layers (fog, glows) over 16-bit targets.
+    // 1 on (high), 0 off (low; the 5-bit cut stays), unset or "auto" = on. Through framebuffer fetch the dithered fog
+    // sheets were slow on an Intel HD 630 at 2x; with HIGHCOLOR they now blend in fixed function, where it costs little.
+    int g_layerDither = -1;
+    // PS2X_GS_FOG_LOWRES=1 (options: fog quality Low): above scale 1, heavily layered translucent draws (fog sheets,
+    // about ten layers deep over the whole screen) are drawn at native resolution and blended into the scaled target.
+    bool g_lowResFog = false;
     // PS2X_GS_HIGHCOLOR (default 1): keep 16-bit render targets at 8 bits per channel instead of cutting to 5, and skip
     // the dither that only hides that cut. On hardware the steps were blurred by the TV; on a sharp screen a changing
     // light slides the step edges over lit surfaces (characters) as moving contour lines. 0 = exact 5-bit output.
@@ -2021,6 +2028,7 @@ struct GSGpuBackend::Recorder
         // and leaves a dotted, spiky haze; kept at 8 bits the layers pile up into a white burst over the scene.
         // The cut applies to the Cs term, which the shader computes in full here (fixed function adds Cd * 1).
         const bool exactLayer = ct16 && blend.additive;
+        static const bool s_layerDither = g_layerDither != 0;
         ds.ui[6][2] = (ct16 && (!blend.enable || exactLayer)) ? 1 : 0;
         ds.ui[6][3] = 0;
         // On hardware the pattern builds up with every blended layer; a CRT hid that, a sharp screen does not.
@@ -2028,13 +2036,16 @@ struct GSGpuBackend::Recorder
         // characters drawn with alpha 0x80): without it their lit shading snaps in 8-level steps, and a changing
         // light slides the step edges over them like a moving shadow. Translucent layers stay undithered, except
         // additive ones: without the dither their 5-bit steps band into rings.
-        const bool wantDither = ct16 && (!g_highColor || exactLayer) && (st.dthe & 1u) != 0u && g_dither != 0;
+        const bool wantDither = ct16 && (!g_highColor || (exactLayer && s_layerDither)) && (st.dthe & 1u) != 0u && g_dither != 0;
         const bool dithered = wantDither && (g_dither == 2 || !blend.enable || exactLayer);
         const bool ditherOpaque = wantDither && !dithered;
         ds.ui[9][0] = wantDither ? static_cast<int32_t>(static_cast<uint32_t>(st.dimx)) : 0;
         ds.ui[9][1] = wantDither ? static_cast<int32_t>(static_cast<uint32_t>(st.dimx >> 32u)) : 0;
         ds.ui[9][2] = dithered ? 1 : 0;
-        ds.ui[9][3] = (ditherOpaque ? 1 : 0) | (ct16 && g_highColor && !exactLayer ? 2 : 0);
+        // 4: an additive layer over an 8-bit (HIGHCOLOR) destination. The shader-blend path then dithers and cuts only
+        // the Cs term, as fixed function does; cutting Cd + Cs would quantise the 8-bit background under the whole
+        // primitive (the title spotlight, a 16x16 grid with alpha fading to 0, showed as a square).
+        ds.ui[9][3] = (ditherOpaque ? 1 : 0) | (ct16 && g_highColor && !exactLayer ? 2 : 0) | (ct16 && g_highColor && exactLayer ? 4 : 0);
         ds.uf[0][0] = blend.kC;
         ds.uf[0][1] = blend.kF;
         ds.uf[0][2] = blend.fix;
@@ -2057,8 +2068,11 @@ struct GSGpuBackend::Recorder
         // Without framebuffer fetch (NVIDIA, AMD) a shader-blended draw cannot overlap itself, so a 3D model
         // breaks into thousands of draws; there a 16-bit target alone is blended in fixed function, which only
         // loses the truncation between layers (a colour step at most where translucent layers stack).
+        // With HIGHCOLOR the target keeps 8 bits anyway, so the shader path has nothing to add; the fixed-function path
+        // also cuts an additive layer's Cs term (exactLayer). Framebuffer fetch makes overlapping primitives wait on
+        // each other per pixel: on an Intel HD 630 the throne-room fog sheets cost ~10 ms each at 2x through it.
         const bool date = ((ctx.test >> 14) & 1u) != 0u && !ct24;
-        const bool exact16 = g_accurate16 == 1 || (g_accurate16 < 0 && g_fbFetch.load(std::memory_order_relaxed));
+        const bool exact16 = g_accurate16 == 1 || (g_accurate16 < 0 && g_fbFetch.load(std::memory_order_relaxed) && !g_highColor);
         const bool needAccurate = (blend.enable && ((ct16 && exact16) || stats.blendOverOne != over1Before || stats.blendAd != adBefore ||
                                                     (st.pabe && blend.pabeAlpha < 0) || (fba && blend.outAlphaMode == 1))) ||
                                   stats.fbmskPartial != fbmskBefore || date;
@@ -2898,6 +2912,7 @@ void main()
         int da = ct24 ? 128 : (ct16 ? (d.a >= 128 ? 128 : 0) : (d.a * 128 + 127) / 255);
         if ((uI[8].z & 1) != 0 && ((da >= 128) != ((uI[8].z & 2) != 0))) discard; // DATE
         ivec3 rgb = c.rgb;
+        bool layerCut = (uI[9].w & 4) != 0;
         if (uI[7].x >= 0 && !(uI[4].w != 0 && c.a < 128))
         {
             int cf = uI[7].z == 0 ? c.a : (uI[7].z == 1 ? da : uI[8].x);
@@ -2905,9 +2920,13 @@ void main()
             ivec3 A = sel[min(uI[7].x, 2)];
             ivec3 B = sel[min(uI[7].y, 2)];
             ivec3 D = sel[min(uI[7].w, 2)];
-            rgb = clamp(((A - B) * cf >> 7) + D, ivec3(0), ivec3(255));
+            ivec3 t = (A - B) * cf >> 7;
+            if (layerCut) t = (dither(clamp(t, ivec3(0), ivec3(255)), uI[9].z != 0) >> 3) << 3;
+            rgb = clamp(t + D, ivec3(0), ivec3(255));
         }
-        rgb = dither(rgb, uI[9].z != 0 || ((uI[9].w & 1) != 0 && rgb == c.rgb));
+        else
+            layerCut = false;
+        if (!layerCut) rgb = dither(rgb, uI[9].z != 0 || ((uI[9].w & 1) != 0 && rgb == c.rgb));
         int aw = c.a;
         if (uI[5].z != 0) aw = aw | 128;
         uint px = uint(rgb.r) | (uint(rgb.g) << 8) | (uint(rgb.b) << 16) | (uint(aw & 255) << 24);
@@ -2918,7 +2937,7 @@ void main()
         float ao;
         if (ct16)
         {
-            if ((uI[9].w & 2) == 0) o.rgb = o.rgb & ivec3(~7);
+            if ((uI[9].w & 6) == 0) o.rgb = o.rgb & ivec3(~7);
             ao = o.a >= 128 ? 1.0 : 0.0;
         }
         else
@@ -4020,6 +4039,178 @@ void main()
         return true;
     }
 
+    // ---- Native-resolution pass for layered translucent draws (PS2X_GS_FOG_LOWRES) ----
+    // A blend whose factors do not read the destination is affine in it: after the whole draw a pixel holds
+    // F + T * D, D being what it held before. The draw runs twice at scale 1 into float targets, once over 0 (giving
+    // F) and once over 1 (giving F + T); two passes then apply that to the scaled target: D *= T, D += F. Depth is
+    // tested against a nearest copy of the scaled depth. Only the draw's own coverage and texture detail lose
+    // resolution; what lies under it keeps its full resolution.
+    GLuint lowTexF = 0u, lowTexT = 0u, lowDepth = 0u, lowFboF = 0u, lowFboT = 0u, lowProgram = 0u;
+    GLint locLowF = -1, locLowT = -1, locLowSize = -1, locLowMode = -1;
+    uint32_t lowW = 0u, lowH = 0u;
+    bool lowBroken = false;
+    uint64_t lowDraws = 0u;
+
+    static bool affineFactor(GLenum f)
+    {
+        return f == GL_ZERO || f == GL_ONE || f == GL_SRC_ALPHA || f == GL_ONE_MINUS_SRC_ALPHA || f == GL_SRC_COLOR ||
+               f == GL_ONE_MINUS_SRC_COLOR || f == GL_CONSTANT_ALPHA || f == GL_ONE_MINUS_CONSTANT_ALPHA ||
+               f == GL_CONSTANT_COLOR || f == GL_ONE_MINUS_CONSTANT_COLOR;
+    }
+
+    bool lowResEligible(const Command &c) const
+    {
+        if (!g_lowResFog || kScale < 2 || lowBroken || !replayVerts)
+            return false;
+        const DrawState &ds = c.draw;
+        if (ds.accurate || !ds.blend || ds.depthWrite || ds.topology != 0 || ds.afail != 0 ||
+            (ds.texId & kTexFromSurface) != 0u)
+            return false;
+        if (ds.equation != GL_FUNC_ADD && ds.equation != GL_FUNC_SUBTRACT && ds.equation != GL_FUNC_REVERSE_SUBTRACT)
+            return false;
+        if (!affineFactor(ds.srcRgb) || !affineFactor(ds.dstRgb))
+            return false;
+        const double boxArea = static_cast<double>(std::max(0, c.box[2] - c.box[0] + 1)) * std::max(0, c.box[3] - c.box[1] + 1);
+        if (boxArea < 20000.0)
+            return false;
+        const std::vector<GpuVertex> &v = *replayVerts;
+        double area = 0.0;
+        for (uint32_t i = 0; i + 2 < c.count && c.first + i + 2 < v.size(); i += 3)
+        {
+            const GpuVertex &a = v[c.first + i], &b = v[c.first + i + 1], &d = v[c.first + i + 2];
+            area += std::fabs((b.x - a.x) * (d.y - a.y) - (d.x - a.x) * (b.y - a.y)) * 0.5;
+        }
+        return area >= 3.0 * boxArea; // at least three layers deep on average
+    }
+
+    // Binds the F target at scale 1 with the draw's depth copied in; false when the targets cannot be made.
+    bool lowResPrepare(const DrawState &ds, const Surface &surf)
+    {
+        if (surf.w > lowW || surf.h > lowH || !lowTexF)
+        {
+            lowW = std::max(lowW, surf.w);
+            lowH = std::max(lowH, surf.h);
+            for (GLuint *t : {&lowTexF, &lowTexT, &lowDepth})
+            {
+                if (*t)
+                    glDeleteTextures(1, t);
+                glGenTextures(1, t);
+                glBindTexture(GL_TEXTURE_2D, *t);
+                if (t == &lowDepth)
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, static_cast<GLsizei>(lowW), static_cast<GLsizei>(lowH), 0,
+                                 GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+                else
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, static_cast<GLsizei>(lowW), static_cast<GLsizei>(lowH), 0, GL_RGBA,
+                                 GL_HALF_FLOAT, nullptr);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, t == &lowDepth ? GL_NEAREST : GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, t == &lowDepth ? GL_NEAREST : GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            }
+            for (GLuint *f : {&lowFboF, &lowFboT})
+            {
+                if (!*f)
+                    glGenFramebuffers(1, f);
+                glBindFramebuffer(GL_FRAMEBUFFER, *f);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, f == &lowFboF ? lowTexF : lowTexT, 0);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, lowDepth, 0);
+                if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+                {
+                    std::fprintf(stderr, "[gs:gpu] native-resolution fog off: float targets are not renderable here\n");
+                    lowBroken = true;
+                    return false;
+                }
+            }
+        }
+        if (!lowProgram)
+        {
+            static const char *kVs = R"(#version 300 es
+void main()
+{
+    vec2 p = vec2(float((gl_VertexID & 1) << 2) - 1.0, float((gl_VertexID & 2) << 1) - 1.0);
+    gl_Position = vec4(p, 0.0, 1.0);
+})";
+            static const char *kFs = R"(#version 300 es
+precision highp float;
+uniform highp sampler2D uF; // the draw over 0
+uniform highp sampler2D uT; // the draw over 1
+uniform vec2 uSize;         // their allocated size, in GS pixels
+uniform int uMode;          // 0: T = (over 1) - (over 0), 1: F
+out vec4 oColor;
+void main()
+{
+    vec2 uv = gl_FragCoord.xy / (uSize * float(SCALE));
+    vec4 f = texture(uF, uv);
+    oColor = uMode == 0 ? clamp(texture(uT, uv) - f, 0.0, 1.0) : f;
+})";
+            const GLuint vs = compile(GL_VERTEX_SHADER, kVs);
+            const GLuint fs = compile(GL_FRAGMENT_SHADER, kFs);
+            if (!vs || !fs)
+            {
+                lowBroken = true;
+                return false;
+            }
+            lowProgram = glCreateProgram();
+            glAttachShader(lowProgram, vs);
+            glAttachShader(lowProgram, fs);
+            glLinkProgram(lowProgram);
+            glDeleteShader(vs);
+            glDeleteShader(fs);
+            locLowF = glGetUniformLocation(lowProgram, "uF");
+            locLowT = glGetUniformLocation(lowProgram, "uT");
+            locLowSize = glGetUniformLocation(lowProgram, "uSize");
+            locLowMode = glGetUniformLocation(lowProgram, "uMode");
+        }
+        glDisable(GL_SCISSOR_TEST);
+        if (ds.depth >= 0)
+        {
+            const Surface &dz = surfaces[static_cast<size_t>(ds.depth)];
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, fboFor(ds.surface, ds.depth));
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, lowFboF);
+            const GLint w = static_cast<GLint>(std::min(dz.w, surf.w)), h = static_cast<GLint>(std::min(dz.h, surf.h));
+            glBlitFramebuffer(0, 0, w * kScale, h * kScale, 0, 0, w, h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+        }
+        glViewport(0, 0, static_cast<GLsizei>(surf.w), static_cast<GLsizei>(surf.h));
+        return true;
+    }
+
+    // D *= T, then D += F, over the draw's scissor in the scaled target.
+    void lowResComposite(const DrawState &ds, const Surface &surf)
+    {
+        glBindFramebuffer(GL_FRAMEBUFFER, fboFor(ds.surface, -1));
+        glViewport(0, 0, static_cast<GLsizei>(surf.w * kScale), static_cast<GLsizei>(surf.h * kScale));
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(ds.scissor[0] * kScale, ds.scissor[1] * kScale, (ds.scissor[2] - ds.scissor[0] + 1) * kScale,
+                  (ds.scissor[3] - ds.scissor[1] + 1) * kScale);
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glUseProgram(lowProgram);
+        currentProgram = lowProgram;
+        glBindSampler(0, 0u);
+        glBindSampler(1, 0u);
+        currentSampler = 0u;
+        glUniform1i(locLowF, 0);
+        glUniform1i(locLowT, 1);
+        glUniform2f(locLowSize, static_cast<float>(lowW), static_cast<float>(lowH));
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, lowTexT);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, lowTexF);
+        glEnable(GL_BLEND);
+        glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+        glUniform1i(locLowMode, 0);
+        glBlendFuncSeparate(GL_ZERO, GL_SRC_COLOR, GL_ZERO, GL_SRC_ALPHA);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glUniform1i(locLowMode, 1);
+        glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ONE, GL_ONE);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, emptyTex);
+        glActiveTexture(GL_TEXTURE0);
+        ++lowDraws;
+    }
+
     void draw(const Command &c)
     {
         const DrawState &ds = c.draw;
@@ -4142,6 +4333,29 @@ void main()
         const GLenum mode = ds.topology == 1 ? GL_LINES : GL_TRIANGLES;
         auto setMask = [](int m) { glColorMask((m & 1) != 0, (m & 2) != 0, (m & 4) != 0, (m & 8) != 0); };
 
+        if (lowResEligible(c) && lowResPrepare(ds, surf))
+        {
+            ui[4][2] = 0;
+            selectProgram(ui);
+            glUniform4iv(uniI, 10, &ui[0][0]);
+            glUniform4fv(uniF, 3, &ds.uf[0][0]);
+            glDepthMask(GL_FALSE);
+            for (int pass = 0; pass < 2; ++pass)
+            {
+                glBindFramebuffer(GL_FRAMEBUFFER, pass == 0 ? lowFboF : lowFboT);
+                glDisable(GL_SCISSOR_TEST);
+                setMask(15);
+                const GLfloat clear[4] = {pass * 1.0f, pass * 1.0f, pass * 1.0f, pass * 1.0f};
+                glClearBufferfv(GL_COLOR, 0, clear);
+                glEnable(GL_SCISSOR_TEST);
+                glScissor(ds.scissor[0], ds.scissor[1], ds.scissor[2] - ds.scissor[0] + 1, ds.scissor[3] - ds.scissor[1] + 1);
+                setMask(ds.colorMask);
+                glDrawArrays(mode, static_cast<GLint>(vboBase + c.first), static_cast<GLsizei>(c.count));
+            }
+            lowResComposite(ds, surf);
+            return;
+        }
+
         // Pass 0: pixels that pass the alpha test (all pixels without one).
         ui[4][2] = 0;
         selectProgram(ui);
@@ -4184,7 +4398,8 @@ void main()
     struct ProfKind
     {
         double ms = 0.0;
-        uint64_t n = 0u, px = 0u;
+        uint64_t n = 0u, px = 0u, verts = 0u;
+        double area = 0.0; // summed triangle area in GS pixels (overdraw = area / px)
     };
     std::map<std::string, ProfKind> profKinds;
     uint64_t profPresent = 0u;
@@ -4211,17 +4426,19 @@ void main()
         if (c.type == Command::Type::Draw)
         {
             const DrawState &ds = c.draw;
-            char k[200];
+            char k[320];
             const int64_t px = static_cast<int64_t>(std::max(0, c.box[2] - c.box[0] + 1)) * std::max(0, c.box[3] - c.box[1] + 1);
-            std::snprintf(k, sizeof(k), " topo=%d spr=%d acc=%d blend=%d rt=%d zw=%d zt=%d afail=%d surf=%d box=%s", ds.topology,
+            std::snprintf(k, sizeof(k), " topo=%d spr=%d acc=%d blend=%d rt=%d zw=%d zt=%d afail=%d fog=%d ct16=%d tex=%d alu=%d,%d,%d,%d lin=%d wrap=%d,%d tex=%dx%d mip=%d surf=%d box=%s", ds.topology,
                           ds.sprite, ds.accurate, ds.blend ? 1 : 0, (ds.texId & kTexFromSurface) ? 1 : 0, ds.depthWrite ? 1 : 0,
-                          ds.depth >= 0 ? 1 : 0, ds.afail, ds.surface,
+                          ds.depth >= 0 ? 1 : 0, ds.afail, ds.ui[3][3], ds.ui[5][3], ds.texId != 0 ? 1 : 0,
+                          ds.ui[7][0], ds.ui[7][1], ds.ui[7][2], ds.ui[7][3], ds.ui[0][2], ds.ui[1][0], ds.ui[1][1], ds.ui[0][0],
+                          ds.ui[0][1], ds.uf[2][3] > 0.5f ? 1 : 0, ds.surface,
                           px >= 200000 ? "full" : px >= 20000 ? "big" : px >= 2000 ? "mid" : "small");
             profKey += k;
         }
         glBeginQuery(0x88BF /* GL_TIME_ELAPSED_EXT */, profQuery);
     }
-    void profEnd(const Command &c)
+    void profEnd(const Command &c, const std::vector<GpuVertex> &verts)
     {
         glEndQuery(0x88BF);
         if (c.type == Command::Type::Draw)
@@ -4233,7 +4450,16 @@ void main()
         k.ms += ns / 1.0e6;
         ++k.n;
         if (c.type == Command::Type::Draw)
+        {
             k.px += static_cast<uint64_t>(std::max(0, c.box[2] - c.box[0] + 1)) * std::max(0, c.box[3] - c.box[1] + 1);
+            k.verts += c.count;
+            if (c.type == Command::Type::Draw && c.draw.topology == 0)
+                for (uint32_t i = 0; i + 2 < c.count && c.first + i + 2 < verts.size(); i += 3)
+                {
+                    const GpuVertex &a = verts[c.first + i], &b = verts[c.first + i + 1], &d = verts[c.first + i + 2];
+                    k.area += std::fabs((b.x - a.x) * (d.y - a.y) - (d.x - a.x) * (b.y - a.y)) * 0.5;
+                }
+        }
     }
     void profPresented()
     {
@@ -4248,8 +4474,10 @@ void main()
                     total += e.second.ms;
                 std::fprintf(stderr, "[gs:gpu:prof] total %.1f ms\n", total);
                 for (size_t i = 0; i < v.size() && i < 40u; ++i)
-                    std::fprintf(stderr, "[gs:gpu:prof] %8.2f ms %7llu x %11llu px  %s\n", v[i].second.ms,
-                                 (unsigned long long)v[i].second.n, (unsigned long long)v[i].second.px, v[i].first.c_str());
+                    std::fprintf(stderr, "[gs:gpu:prof] %8.2f ms %7llu x %11llu px %9llu verts over %.1f  %s\n", v[i].second.ms,
+                                 (unsigned long long)v[i].second.n, (unsigned long long)v[i].second.px,
+                                 (unsigned long long)v[i].second.verts,
+                                 v[i].second.px ? v[i].second.area / static_cast<double>(v[i].second.px) : 0.0, v[i].first.c_str());
                 profKinds.clear();
             }
         }
@@ -4388,7 +4616,7 @@ void main()
                 break;
             }
             if (prof)
-                profEnd(c);
+                profEnd(c, verts);
             if (c.type == Command::Type::Snapshot)
                 profPresented();
         }
@@ -4771,6 +4999,10 @@ GSGpuBackend::GSGpuBackend()
         g_dumpMinPrims = std::max<uint64_t>(1u, std::strtoull(v, nullptr, 10));
     if (const char *v = std::getenv("PS2X_GS_DITHER"))
         g_dither = std::atoi(v);
+    if (const char *v = std::getenv("PS2X_GS_LAYER_DITHER"); v && *v && std::strcmp(v, "auto") != 0)
+        g_layerDither = std::strcmp(v, "0") != 0 ? 1 : 0;
+    if (const char *v = std::getenv("PS2X_GS_FOG_LOWRES"))
+        g_lowResFog = std::strcmp(v, "0") != 0;
     if (const char *v = std::getenv("PS2X_GS_HIGHCOLOR"))
         g_highColor = std::strcmp(v, "0") != 0;
     if (const char *v = std::getenv("PS2X_GS_MIPMAP"))

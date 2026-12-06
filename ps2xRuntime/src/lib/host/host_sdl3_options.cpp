@@ -4,6 +4,7 @@
 // the settings file when the overlay closes. Renderer, internal resolution and language are read at start-up, so the
 // overlay says when a restart is needed.
 #include "runtime/ps2_options_ui.h"
+#include "runtime/ps2_pacing.h"
 #include "runtime/ps2_settings.h"
 #include "ps2_host_backend.h"
 #include "host_sdl3_internal.h"
@@ -94,6 +95,8 @@ namespace ps2x::options
         constexpr const char *kScalingLabels[] = {"4:3 (as on a TV)", "Source pixels (640x448)", "4:3, whole multiples only", "Stretch to window"};
         constexpr const char *kRendererIds[] = {"gpu", "cpu"};
         constexpr const char *kRendererLabels[] = {"GPU (OpenGL ES 3)", "CPU (software, slow)"};
+        constexpr const char *kFogIds[] = {"auto", "high", "low"};
+        constexpr const char *kFogLabels[] = {"Auto (high)", "High (as on the PS2)", "Low (fog at native resolution)"};
 
         bool g_visible = false;
         bool g_dirty = false;
@@ -103,6 +106,7 @@ namespace ps2x::options
         // Values the running game started with, to tell when a restart is needed.
         std::string g_startRenderer, g_startLanguage;
         int g_startScale = 1;
+        std::string g_startFog = "auto";
         bool g_startWide = false;
 
         template <size_t N>
@@ -215,6 +219,9 @@ namespace ps2x::options
             const std::string disc = settings::global().get("game.disc_dir");
             return disc.empty() ? std::filesystem::path() : settings::pathFromUtf8(disc).parent_path() / "lang";
         }
+
+        bool g_fastForwardOn = false; // fast-forward switched on (toggle mode, the Game tab or PS2X_FAST_FORWARD)
+        int g_fastForwardEnvSpeed = 0; // PS2X_FAST_FORWARD
 
         bool combo(const char *label, int &index, const char *const *items, int count)
         {
@@ -333,6 +340,16 @@ namespace ps2x::options
                 s.setInt("display.render_scale", scale);
                 g_dirty = true;
             }
+            int fog = indexOf(kFogIds, s.get("display.fog_quality", "auto"), 0);
+            if (renderer == 0 && combo("Fog and glow quality", fog, kFogLabels, 3))
+            {
+                s.set("display.fog_quality", kFogIds[fog]);
+                g_dirty = true;
+            }
+            if (renderer == 0 && ImGui::IsItemHovered())
+                ImGui::SetTooltip("High dithers fog and glow layers like the PS2.\n"
+                                  "Low draws heavy fog layers at native resolution (softer fog, much faster above 1x\n"
+                                  "on integrated GPUs) and drops their dither; the rest keeps the internal resolution.");
             bool wide = s.getBool("display.widescreen", false);
             if (ImGui::Checkbox("Widescreen (16:9)", &wide))
             {
@@ -461,8 +478,12 @@ namespace ps2x::options
             }
         }
 
+        void drawSpeed(Settings &s); // below, with the rest of fast-forward
+
         void drawGame(Settings &s)
         {
+            drawSpeed(s);
+            ImGui::SeparatorText("Language");
             const auto langs = settings::availableLanguages(languageDir());
             const std::string chosen = s.get("game.language", currentLanguage());
             std::string currentName = chosen;
@@ -508,7 +529,15 @@ namespace ps2x::options
     void applySaved()
     {
         const Settings &s = settings::global();
+        // PS2X_FAST_FORWARD=2..4: start with fast-forward on at that speed (for tests; the setting is not changed).
+        if (const char *ff = std::getenv("PS2X_FAST_FORWARD"); ff && std::atoi(ff) >= 2)
+        {
+            g_fastForwardOn = true;
+            g_fastForwardEnvSpeed = std::clamp(std::atoi(ff), 2, 4);
+        }
         g_startRenderer = std::getenv("PS2X_GS") ? std::getenv("PS2X_GS") : "cpu";
+        g_startFog = std::getenv("PS2X_GS_LAYER_DITHER") ? std::string(std::getenv("PS2X_GS_LAYER_DITHER")) : std::string("auto");
+        g_startFog = g_startFog == "1" ? "high" : g_startFog == "0" ? "low" : "auto";
         g_startScale = std::getenv("PS2X_GS_SCALE") ? std::clamp(std::atoi(std::getenv("PS2X_GS_SCALE")), 1, 4) : 1;
         g_startWide = std::getenv("PS2X_WIDESCREEN") && std::strcmp(std::getenv("PS2X_WIDESCREEN"), "0") != 0 &&
                       *std::getenv("PS2X_WIDESCREEN") != '\0';
@@ -549,6 +578,88 @@ namespace ps2x::options
         } g_rate;
 
         bool showFps() { return settings::global().getBool("display.show_fps", false); }
+
+        // Fast-forward: the ` key (left of 1) or the Game tab. "hold" runs fast while the key is down, "toggle"
+        // switches it with each press. The on state of toggle mode is not saved: every start is at full speed.
+        bool g_fastForwardActive = false;
+
+        int fastForwardSpeed(const Settings &s)
+        {
+            return g_fastForwardEnvSpeed ? g_fastForwardEnvSpeed : std::clamp(s.getInt("game.fast_forward_speed", 3), 2, 4);
+        }
+        bool fastForwardHold(const Settings &s) { return s.get("game.fast_forward_key", "hold") != "toggle"; }
+
+        void updateFastForward()
+        {
+            const Settings &s = settings::global();
+            const bool pressed = host::fastForwardKeyPressed();
+            if (fastForwardHold(s))
+                g_fastForwardActive = g_fastForwardOn || host::fastForwardKeyDown();
+            else
+            {
+                if (pressed)
+                    g_fastForwardOn = !g_fastForwardOn;
+                g_fastForwardActive = g_fastForwardOn;
+            }
+            ps2x::pacing::setNormalSpeedOnInput(s.getBool("game.fast_forward_normal_on_input", true));
+            ps2x::pacing::setFastForward(g_fastForwardActive ? static_cast<uint32_t>(fastForwardSpeed(s)) : 1u);
+        }
+
+        void drawFastForward()
+        {
+            const ImGuiViewport *vp = ImGui::GetMainViewport();
+            const float scale = std::clamp(vp->Size.y / 720.0f, 1.0f, 3.0f);
+            ImGui::PushFont(nullptr, 16.0f * scale);
+            ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x - 8.0f * scale, vp->Pos.y + 8.0f * scale), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+            ImGui::SetNextWindowBgAlpha(0.55f);
+            const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+                                           ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
+                                           ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoMove;
+            if (ImGui::Begin("##fastforward", nullptr, flags))
+            {
+                const uint32_t now = ps2x::pacing::gameSpeed();
+                if (now > 1u)
+                    ImGui::Text(">> %ux", static_cast<unsigned>(now));
+                else
+                    ImGui::TextDisabled(">> %dx (1x while a button is held)", fastForwardSpeed(settings::global()));
+            }
+            ImGui::End();
+            ImGui::PopFont();
+        }
+
+        void drawSpeed(Settings &s)
+        {
+            ImGui::SeparatorText("Speed");
+            if (ImGui::Checkbox("Fast-forward", &g_fastForwardOn))
+                updateFastForward();
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Or use the ` key (left of 1). Not saved: the game always starts at full speed.");
+            static const char *const kSpeedLabels[] = {"2x", "3x", "4x"};
+            int speed = fastForwardSpeed(s) - 2;
+            if (combo("Fast-forward speed", speed, kSpeedLabels, 3))
+            {
+                s.setInt("game.fast_forward_speed", speed + 2);
+                g_dirty = true;
+            }
+            static const char *const kKeyIds[] = {"hold", "toggle"};
+            static const char *const kKeyLabels[] = {"Hold to fast-forward", "Press to switch on and off"};
+            int key = fastForwardHold(s) ? 0 : 1;
+            if (combo("` key", key, kKeyLabels, 2))
+            {
+                s.set("game.fast_forward_key", kKeyIds[key]);
+                g_fastForwardOn = false;
+                g_dirty = true;
+            }
+            bool normalOnInput = s.getBool("game.fast_forward_normal_on_input", true);
+            if (ImGui::Checkbox("Full speed while a button is held", &normalOnInput))
+            {
+                s.setBool("game.fast_forward_normal_on_input", normalOnInput);
+                g_dirty = true;
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Menus and the cursor move one step per press as usual; fast-forward resumes when you let go.");
+            ImGui::TextDisabled("Speeds up the game's clock: movement, battles, text and music cues alike.");
+        }
 
         void drawFrameRate()
         {
@@ -791,13 +902,16 @@ namespace ps2x::options
             save();
         }
         syncVisibility();
-        return g_visible || showFps();
+        updateFastForward();
+        return g_visible || showFps() || g_fastForwardActive;
     }
 
     void draw()
     {
         if (showFps())
             drawFrameRate();
+        if (g_fastForwardActive)
+            drawFastForward();
         if (!g_visible)
             return;
         Settings &s = settings::global();
@@ -843,10 +957,22 @@ namespace ps2x::options
             const bool restart = s.get("display.renderer", "gpu") != g_startRenderer ||
                                  (g_startRenderer == "gpu" && std::clamp(s.getInt("display.render_scale", 1), 1, 4) != g_startScale) ||
                                  s.getBool("display.widescreen", false) != g_startWide ||
+                                 (g_startRenderer == "gpu" && s.get("display.fog_quality", "auto") != g_startFog) ||
                                  s.get("game.language", g_startLanguage) != g_startLanguage;
             ImGui::Separator();
             if (restart)
-                ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Restart the game to apply the renderer, resolution or language.");
+            {
+                ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Restart the game to apply the renderer, resolution, fog quality or language.");
+                if (settings::canRestart())
+                {
+                    if (ImGui::Button("Restart now"))
+                        settings::restartProcess();
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Saves the settings and starts the game again from the beginning.\n"
+                                          "Progress since your last save (or save state) is lost.");
+                    ImGui::SameLine();
+                }
+            }
             if (ImGui::Button("Close (F10)"))
                 open = false;
             if (g_capturing < 0 && g_captureEndFrame != ImGui::GetFrameCount() && ImGui::IsKeyPressed(ImGuiKey_Escape, false))

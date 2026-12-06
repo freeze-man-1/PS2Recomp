@@ -72,6 +72,13 @@ namespace ps2x::settings
 
     void setEnv(const char *name, const std::string &value); // portable setenv (overwrites)
 
+    // Options "Restart now": main() records its arguments; restartProcess() saves the settings, clears the variables
+    // applyToEnvironment() set (so the saved settings apply again; variables given on the command line stay) and
+    // starts the program again with the same arguments. Returns only if that failed.
+    void rememberLaunch(int argc, char *argv[]);
+    bool canRestart();
+    void restartProcess();
+
     // Paths are stored as UTF-8 text; these convert without the Windows ANSI code page getting in the way.
     std::filesystem::path pathFromUtf8(const std::string &text);
     std::string pathToUtf8(const std::filesystem::path &path);

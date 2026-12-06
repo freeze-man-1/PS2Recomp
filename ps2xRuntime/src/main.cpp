@@ -234,6 +234,7 @@ int main(int argc, char *argv[])
     {
 #if !defined(PLATFORM_VITA) && !defined(__ANDROID__)
         // Settings first: they set the PS2X_* variables the runtime reads while it starts (unless already set).
+        ps2x::settings::rememberLaunch(argc, argv);
         ps2x::settings::applyToEnvironment(ps2x::settings::global());
 #endif
         std::filesystem::path pathObj = getExecutablePath(argc, argv);

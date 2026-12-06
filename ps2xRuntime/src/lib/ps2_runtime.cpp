@@ -11,6 +11,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ee_scheduler.h"
 #include "ThreadNaming.h"
+#include "runtime/ps2_pacing.h"
 #include "Kernel/Stubs/Audio.h"
 #include "Kernel/Stubs/GS.h"
 #include "Kernel/Stubs/MPEG.h"
@@ -62,6 +63,36 @@ namespace ps2x::perf
 
 namespace ps2x::pacing
 {
+    namespace
+    {
+        std::atomic<uint32_t> g_fastForward{1u};
+        std::atomic<bool> g_normalOnInput{true};
+        std::atomic<int64_t> g_lastInputNs{std::numeric_limits<int64_t>::min() / 2};
+        // Released for this long before fast-forward resumes: quick taps through a menu stay at full speed.
+        constexpr int64_t kInputGraceNs = 400'000'000;
+
+        int64_t steadyNs()
+        {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        }
+    }
+
+    void setFastForward(uint32_t speed) { g_fastForward.store(std::clamp<uint32_t>(speed, 1u, 4u), std::memory_order_relaxed); }
+    uint32_t fastForward() { return g_fastForward.load(std::memory_order_relaxed); }
+    void setNormalSpeedOnInput(bool on) { g_normalOnInput.store(on, std::memory_order_relaxed); }
+    void noteGameInput() { g_lastInputNs.store(steadyNs(), std::memory_order_relaxed); }
+
+    uint32_t gameSpeed()
+    {
+        const uint32_t speed = g_fastForward.load(std::memory_order_relaxed);
+        if (speed <= 1u)
+            return 1u;
+        if (g_normalOnInput.load(std::memory_order_relaxed) &&
+            steadyNs() - g_lastInputNs.load(std::memory_order_relaxed) < kInputGraceNs)
+            return 1u;
+        return speed;
+    }
+
     void noteVBlank() // EeScheduler, at every vertical blank
     {
         g_vblanks.fetch_add(1u, std::memory_order_release);
