@@ -29,6 +29,12 @@ public:
             Submit(batch);
         }
     }
+    // A PACKED GIF loop of triangles (see gs_packed.h) starting from `start`, drawn under `state`: true when the
+    // backend took it (it decodes the packet itself, later); false and the front end decodes it.
+    virtual bool SubmitPacked(const GSDrawState &, const struct GSPackedState &, const uint8_t *, const uint8_t *, uint32_t, uint32_t)
+    {
+        return false;
+    }
     virtual void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) = 0;
 
     virtual void BeginTransfer(const GSTransferCommand &command) = 0;

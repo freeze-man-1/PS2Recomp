@@ -1,3 +1,4 @@
+#include "runtime/ps2_vu1_thread.h"
 #include "runtime/ps2_savestate.h"
 
 #include "ps2_runtime.h"
@@ -169,7 +170,7 @@ struct PS2SaveStateAccess
             return "a DMA transfer is pending";
         if (!rt.m_gifArbiter.m_queue.empty())
             return "GIF packets are queued";
-        if (!rt.m_gs.m_run.empty())
+        if (rt.m_gs.m_runVerts != 0u)
             return "the GS has a draw in progress";
         if (ps2_stubs::memoryCardBusy())
             return "the memory card is in use";
@@ -706,6 +707,7 @@ struct PS2SaveStateAccess
         m.markVU0CodeModified();
         m.markVU1CodeModified();
         m.m_ioRegisters = loadPodMap<std::unordered_map<uint32_t, uint32_t>>(r);
+        m.ioRegistersReplaced();
         loadGsRegs(r, m.gs_regs);
         r.pod(m.vif0_regs);
         r.pod(m.vif1_regs);
@@ -822,7 +824,7 @@ struct PS2SaveStateAccess
         r.pod(gs.m_preferredDisplaySourceFrame);
         gs.m_preferredDisplayDestFbp = r.u32();
         r.pod(gs.m_hasPreferredDisplaySource);
-        gs.m_run.clear();
+        gs.m_runVerts = 0u;
         return !r.failed();
     }
 
@@ -1161,6 +1163,8 @@ namespace ps2x::savestate
             job.since = g_queue.front().since;
             sections = g_sections;
         }
+        // VIF1/VU1/GIF work handed to the VU1 thread finishes first: a save must hold it, a load replaces its state.
+        ps2x::vu1thread::sync(ps2x::vu1thread::Wait::SaveState);
         // A load can happen anywhere: it replaces every thread, so whatever was half done is dropped with them, and
         // the host-side work around it is reset in PS2SaveStateAccess::load(). Only a save needs a quiet moment.
         const std::string busy = job.op == Op::Save ? PS2SaveStateAccess::busyReason(runtime, sections) : std::string();

@@ -20,6 +20,8 @@
 #include <vector>
 #include <map>
 #include <string>
+#include <unordered_map>
+#include <string>
 #include <xmmintrin.h>
 
 namespace
@@ -238,6 +240,20 @@ VU1Interpreter::VU1Interpreter(Unit unit)
 
 void VU1Interpreter::resetScheduler()
 {
+    if (m_schedulerDirty)
+        clearPipelines();
+    m_workingClip = m_state.clip;
+    m_viBranchBackupValue = 0;
+    m_viBranchBackupReg = 0;
+    m_viBranchBackupValid = false;
+    m_stopRequested = false;
+    m_pendingHaltD = false;
+    m_pendingHaltT = false;
+}
+
+void VU1Interpreter::clearPipelines()
+{
+    m_schedulerDirty = false;
     m_flagPipeline = {};
     m_fdiv = {};
     m_efu = {};
@@ -254,13 +270,6 @@ void VU1Interpreter::resetScheduler()
     m_accLatestWrite = {};
     m_nextWriteSequence = 0;
     m_efuResourceReady = 0;
-    m_workingClip = m_state.clip;
-    m_viBranchBackupValue = 0;
-    m_viBranchBackupReg = 0;
-    m_viBranchBackupValid = false;
-    m_stopRequested = false;
-    m_pendingHaltD = false;
-    m_pendingHaltT = false;
 }
 
 void VU1Interpreter::reset()
@@ -1988,6 +1997,27 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                 nativeKicks.submit = false;
                 s_kickCapture = &nativeKicks;
             }
+            // PS2X_VU1_CAPTURE=<dir>: saves the inputs of calls PS2X_VU1_CAPTURE_SKIP.. (+64) of every program
+            // (state, then data memory) for benchmarks of the lifted code outside the game.
+            static const char *const captureDir = std::getenv("PS2X_VU1_CAPTURE");
+            if (captureDir && *captureDir)
+            {
+                static const uint64_t skip = std::getenv("PS2X_VU1_CAPTURE_SKIP") ? std::strtoull(std::getenv("PS2X_VU1_CAPTURE_SKIP"), nullptr, 0) : 2000u;
+                static std::unordered_map<std::string, uint64_t> calls;
+                const uint64_t n = calls[program->name]++;
+                if (n >= skip && n < skip + 64u)
+                {
+                    char path[512];
+                    std::snprintf(path, sizeof(path), "%s/%s_%03llu.bin", captureDir, program->name,
+                                  static_cast<unsigned long long>(n - skip));
+                    if (FILE *f = std::fopen(path, "wb"))
+                    {
+                        std::fwrite(&m_state, sizeof(m_state), 1, f);
+                        std::fwrite(vuData, 1, dataSize, f);
+                        std::fclose(f);
+                    }
+                }
+            }
             const unsigned int control = _mm_getcsr();
             _mm_setcsr(control | _MM_ROUND_TOWARD_ZERO | 0x8040u); // FTZ | DAZ
             ps2x::vu1::NativeContext context{m_state, vuData, dataSize, this, s_kickPath1};
@@ -2076,6 +2106,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         }
     }
 
+    m_schedulerDirty = true;
     const int previousRoundingMode = std::fegetround();
     const unsigned int interpreterControl = _mm_getcsr();
     const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;

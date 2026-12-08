@@ -1,6 +1,7 @@
 // Based on Blackline Interactive implementation
 #include "vu/ps2_vu1_native.h"
 #include "runtime/ps2_memory.h"
+#include "runtime/ps2_vu1_thread.h"
 #include <algorithm>
 #include <cstring>
 #include <vector>
@@ -461,6 +462,100 @@ namespace
     };
 }
 
+
+// Same command lengths and breaks as processVIF1Segments() below; only CYCLE, the pending DIRECT IMAGE data and the
+// PATH3 mask are kept. Keep the two in step.
+void ps2x::vu1thread::walkVif1(Vif1Walk &walk, const uint8_t *data, uint32_t sizeBytes)
+{
+    uint32_t pos = 0u;
+    while (pos + 4u <= sizeBytes)
+    {
+        if (walk.pendingImageQwc != 0u)
+        {
+            const uint32_t availableQw = (sizeBytes - pos) / 16u;
+            if (availableQw == 0u)
+                break;
+            const uint32_t chunkQw = std::min<uint32_t>(walk.pendingImageQwc, availableQw);
+            pos += chunkQw * 16u;
+            walk.pendingImageQwc -= chunkQw;
+            continue;
+        }
+        uint32_t cmd;
+        std::memcpy(&cmd, data + pos, 4u);
+        pos += 4u;
+        const uint8_t opcode = (cmd >> 24) & 0x7Fu;
+        const uint16_t imm = cmd & 0xFFFFu;
+        const uint8_t num = (cmd >> 16) & 0xFFu;
+        if (opcode == VIF_STCYCL)
+            walk.cycle = imm;
+        else if (opcode == VIF_MSKPATH3)
+            walk.path3Masked = (imm & 0x8000u) != 0u;
+        else if (opcode == VIF_STMASK)
+        {
+            if (pos + 4u > sizeBytes)
+                break;
+            pos += 4u;
+        }
+        else if (opcode == VIF_STROW || opcode == VIF_STCOL)
+        {
+            if (pos + 16u > sizeBytes)
+                break;
+            pos += 16u;
+        }
+        else if (opcode == VIF_MPG)
+        {
+            pos += ((num == 0u) ? 256u : static_cast<uint32_t>(num)) * 8u;
+            if (pos > sizeBytes)
+                break;
+        }
+        else if (opcode == VIF_DIRECT || opcode == VIF_DIRECTHL)
+        {
+            uint32_t qwCount = imm == 0u ? 65536u : imm;
+            const uint32_t availableQw = (sizeBytes - pos) / 16u;
+            const bool truncated = qwCount > availableQw;
+            if (truncated)
+                qwCount = availableQw;
+            if (qwCount > 0u)
+            {
+                const uint32_t pendingImageQw = pendingGifImageQwc(data + pos, qwCount * 16u);
+                if (pendingImageQw != 0u)
+                    walk.pendingImageQwc = pendingImageQw;
+            }
+            pos += qwCount * 16u;
+            if (truncated)
+                break;
+        }
+        else if ((opcode & 0x60u) == 0x60u)
+        {
+            const uint32_t vn = (opcode >> 2) & 0x3u;
+            const uint32_t vl = opcode & 0x3u;
+            const uint32_t components = vn + 1u;
+            const uint32_t bitsPerComponent = vl == 0u ? 32u : vl == 1u ? 16u : vl == 2u ? 8u : (vn == 3u ? 4u : 16u);
+            const uint32_t bitsPerVector = (vl == 3u && vn == 3u) ? 16u : components * bitsPerComponent;
+            const uint32_t bytesPerVector = (bitsPerVector + 7u) / 8u;
+            const uint32_t writeVectorCount = (num == 0u) ? 256u : static_cast<uint32_t>(num);
+            uint32_t cl = walk.cycle & 0xFFu;
+            uint32_t wl = (walk.cycle >> 8) & 0xFFu;
+            if (cl == 0u)
+                cl = 1u;
+            if (wl == 0u)
+                wl = 1u;
+            uint32_t sourceVectorCount = writeVectorCount;
+            if (cl < wl)
+            {
+                const uint32_t fullBlocks = writeVectorCount / wl;
+                uint32_t remainder = writeVectorCount % wl;
+                if (remainder > cl)
+                    remainder = cl;
+                sourceVectorCount = fullBlocks * cl + remainder;
+            }
+            pos += (sourceVectorCount * bytesPerVector + 3u) & ~3u;
+            if (pos > sizeBytes)
+                break;
+        }
+    }
+}
+
 void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 {
     const VifSegment one{data, sizeBytes};
@@ -469,6 +564,8 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
 void PS2Memory::processVIF1Segments(const VifSegment *segments, size_t count)
 {
+    if (!ps2x::vu1thread::onWorker())
+        ps2x::vu1thread::sync(ps2x::vu1thread::Wait::Direct);
     VifSource src(segments, count);
     const uint32_t sizeBytes = src.size();
     if (sizeBytes == 0u)

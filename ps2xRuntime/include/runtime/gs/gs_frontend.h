@@ -159,6 +159,7 @@ private:
                                    const uint8_t *data,
                                    uint32_t sizeBytes);
     void vertexKick(bool drawing);
+    bool packedTriangleLoop(const uint8_t *data, const uint8_t *regs, uint32_t nreg, uint32_t nloop);
 
     void recordDebugEventUnlocked(GSDebugHistoryEntry entry);
     GSDebugHistoryEntry makeDebugEventUnlocked(GSDebugEventKind kind) const;
@@ -219,7 +220,8 @@ private:
 
 
     static constexpr uint32_t kMaxRunTriangles = 512u;
-    std::vector<GSVertex> m_run;
+    std::unique_ptr<GSVertex[]> m_run; // kMaxRunTriangles * 3 vertices
+    uint32_t m_runVerts = 0u;
     GSDrawState m_runState{};
     bool m_runsEnabled = true;
 

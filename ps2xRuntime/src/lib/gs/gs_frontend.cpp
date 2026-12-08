@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include "runtime/gs/gs_packed.h"
 #include <iostream>
 #include <sstream>
 
@@ -113,7 +114,7 @@ GS::GS()
 {
     if (const char *v = std::getenv("PS2X_GS_RUNS"))
         m_runsEnabled = v[0] != '0';
-    m_run.reserve(kMaxRunTriangles * 3u);
+    m_run.reset(new GSVertex[kMaxRunTriangles * 3u]);
     reset();
 }
 
@@ -133,7 +134,7 @@ void GS::reset()
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     std::memset(m_ctx, 0, sizeof(m_ctx));
     m_prim = {};
-    m_run.clear();
+    m_runVerts = 0u;
     m_primRegister = {};
     m_prmodeRegister = {};
     m_curR = 0x80;
@@ -720,6 +721,12 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 
         if (flg == GIF_FMT_PACKED)
         {
+            const uint64_t loopBytes = static_cast<uint64_t>(nloop) * nreg * 16u;
+            if (offset + loopBytes <= sizeBytes && packedTriangleLoop(data + offset, regs, nreg, nloop))
+            {
+                offset += static_cast<uint32_t>(loopBytes);
+                continue;
+            }
             for (uint32_t loop = 0; loop < nloop; ++loop)
             {
                 for (uint32_t r = 0; r < nreg; ++r)
@@ -898,6 +905,84 @@ bool GS::tryProcessNativeImageUploadPacket(const uint8_t *data, uint32_t sizeByt
 
     uploadImageNativeUnlocked(regs[0], regs[1], regs[2], regs[3], data + offset, imageBytes);
     return true;
+}
+
+// The PACKED loop of a mesh: triangles, strips or fans sent as ST / RGBAQ / UV / XYZF2 / XYZ2 / FOG. Does exactly what
+// writeRegisterPacked() and vertexKick() do for those registers, without a call and a switch per register (a
+// quarter of the VU1 thread in battle). False, having done nothing: the general loop takes the tag.
+bool GS::packedTriangleLoop(const uint8_t *data, const uint8_t *regs, uint32_t nreg, uint32_t nloop)
+{
+#if AGRESSIVE_LOGS
+    (void)data, (void)regs, (void)nreg, (void)nloop;
+    return false;
+#else
+    if (!m_backend || !m_runsEnabled || !m_debugHistoryPaused || ps2x::widescreen::enabled())
+        return false;
+    const uint32_t type = m_prim.type;
+    if (type != GS_PRIM_TRIANGLE && type != GS_PRIM_TRISTRIP && type != GS_PRIM_TRIFAN)
+        return false;
+    const uint32_t xyz = gsPackedVertexRegs(regs, nreg);
+    if (xyz == ~0u || m_vtxCount < 0 || m_vtxCount > 2)
+        return false;
+
+    GSPackedState st;
+    std::memcpy(static_cast<void *>(st.queue), m_vtxQueue, sizeof(st.queue));
+    st.count = static_cast<uint32_t>(m_vtxCount);
+    st.type = type;
+    st.s = m_curS, st.t = m_curT, st.q = m_curQ;
+    st.u = m_curU, st.v = m_curV;
+    st.r = m_curR, st.g = m_curG, st.b = m_curB, st.a = m_curA, st.fog = m_curFog;
+    st.keepZ = gsKeepZFraction();
+    const auto store = [&]
+    {
+        std::memcpy(static_cast<void *>(m_vtxQueue), st.queue, sizeof(st.queue));
+        m_vtxCount = static_cast<int>(st.count);
+        m_curS = st.s, m_curT = st.t, m_curQ = st.q;
+        m_curU = st.u, m_curV = st.v;
+        m_curR = st.r, m_curG = st.g, m_curB = st.b, m_curA = st.a, m_curFog = st.fog;
+    };
+    const uint32_t vertices = nloop * xyz;
+    m_vtxIndex += static_cast<int>(vertices);
+
+    // Hand the packet to the backend's thread whole, and replay only its last loops here for the registers and the
+    // vertex queue that later packets read: one loop to set every register, then enough loops for three vertices
+    // (each loop writes every register in the list). Fans keep their first vertex, so they are decoded here.
+    const uint32_t tail = xyz == 0u ? 0u : (3u + xyz - 1u) / xyz + 1u;
+    const GSDrawState *state = nullptr;
+    GSDrawState drawState;
+    if (type != GS_PRIM_TRIFAN && xyz != 0u && nloop > tail && nloop * nreg <= 16384u &&
+        !(m_hasPreferredDisplaySource && m_ctx[m_prim.ctxt ? 1 : 0].frame.fbp == m_preferredDisplayDestFbp))
+    {
+        flushTriangleRun();
+        drawState = buildDrawState();
+        state = &drawState;
+    }
+    if (state && m_backend->SubmitPacked(*state, st, data, regs, nreg, nloop))
+    {
+        const uint32_t before = st.count + (nloop - tail) * xyz;
+        st.count = type == GS_PRIM_TRIANGLE ? before % 3u : std::min(before, 2u);
+        gsDecodePacked(st, data + static_cast<size_t>(nloop - tail) * nreg * 16u, regs, nreg, tail, [](const GSVertex *) {});
+        store();
+        return true;
+    }
+
+    gsDecodePacked(st, data, regs, nreg, nloop, [&](const GSVertex *tri)
+    {
+        if (m_runVerts == 0u)
+        {
+            m_runState = buildDrawState();
+            // What updatePreferredDisplaySourceForDraw() does for a triangle; the frame cannot change within a run.
+            if (m_hasPreferredDisplaySource && m_runState.context.frame.fbp == m_preferredDisplayDestFbp)
+                m_hasPreferredDisplaySource = false;
+        }
+        std::memcpy(&m_run[m_runVerts], tri, 3u * sizeof(GSVertex));
+        m_runVerts += 3u;
+        if (m_runVerts >= kMaxRunTriangles * 3u)
+            flushTriangleRun();
+    });
+    store();
+    return true;
+#endif
 }
 
 void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
@@ -1093,7 +1178,7 @@ void GS::writeRegister(uint8_t regAddr, uint64_t value)
 
 void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
 {
-    if (!m_run.empty())
+    if (!m_runVerts == 0u)
     {
         switch (regAddr)
         {
@@ -1788,7 +1873,7 @@ void GS::vertexKick(bool drawing)
     if (drawing && m_backend && needed == 3 && m_runsEnabled && m_debugHistoryPaused &&
         (m_prim.type == GS_PRIM_TRIANGLE || m_prim.type == GS_PRIM_TRISTRIP || m_prim.type == GS_PRIM_TRIFAN))
     {
-        if (m_run.empty())
+        if (m_runVerts == 0u)
         {
             m_runState = buildDrawState();
             // What updatePreferredDisplaySourceForDraw() does for a triangle; the frame cannot change within a run.
@@ -1796,8 +1881,9 @@ void GS::vertexKick(bool drawing)
                 m_hasPreferredDisplaySource = false;
         }
         const GSVertex *tri = squeeze ? squeezed : m_vtxQueue;
-        m_run.insert(m_run.end(), tri, tri + 3);
-        if (m_run.size() >= kMaxRunTriangles * 3u)
+        std::memcpy(&m_run[m_runVerts], tri, 3u * sizeof(GSVertex));
+        m_runVerts += 3u;
+        if (m_runVerts >= kMaxRunTriangles * 3u)
             flushTriangleRun();
     }
     else if (drawing && m_backend)
@@ -1841,11 +1927,11 @@ void GS::vertexKick(bool drawing)
 
 void GS::flushTriangleRun()
 {
-    if (m_run.empty())
+    if (m_runVerts == 0u)
         return;
     if (m_backend)
-        m_backend->SubmitTriangles(m_runState, m_run.data(), static_cast<uint32_t>(m_run.size() / 3u));
-    m_run.clear();
+        m_backend->SubmitTriangles(m_runState, m_run.get(), m_runVerts / 3u);
+    m_runVerts = 0u;
 }
 
 void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)

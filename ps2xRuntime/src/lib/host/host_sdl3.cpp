@@ -3,6 +3,10 @@
 // Presentation uses an OpenGL ES 3.0 context (WebGL2 under Emscripten) that the GPU GS backend
 // renders into as well. Input is snapshotted into atomics once per host frame so the guest
 // GameThread can query it without touching SDL concurrently with event processing.
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+#include <emscripten/html5_webgl.h>
+#endif
 #include <cstdlib>
 #include "runtime/gs/gs_widescreen.h"
 #include "ps2_host_backend.h"
@@ -126,6 +130,11 @@ namespace ps2x::host
         bool g_escapeHeld = false;      // ... and still down: kept from the pad
         Scaling g_scaling = Scaling::Aspect43;
         bool g_smooth = true;
+#if defined(__EMSCRIPTEN__)
+        bool g_webOverlayOnly = false; // presentTexture on the web: the window holds only the debug UI
+        bool g_webOverlayDrew = false;
+        bool g_webWindowHasPicture = false; // presentFrame drew a picture (CPU frame, e.g. a movie) into the window
+#endif
         GLuint g_samplers[2] = {0u, 0u}; // nearest, linear
         bool g_captureArmed = false;
         bool g_captureReady = false;
@@ -494,6 +503,30 @@ void main()
             }
         }
 
+        // The picture's size in an outW x outH window for the scaling setting (centred by the caller).
+        void fitPicture(float srcW, float srcH, int outW, int outH, int &dstW, int &dstH)
+        {
+            dstW = outW;
+            dstH = outH;
+            if (g_scaling != Scaling::Stretch)
+            {
+                // Widescreen frames (gs_widescreen.h) hold a 16:9 picture squeezed into the 4:3 frame.
+                const float wide = ps2x::widescreen::presentWide() ? 4.0f / 3.0f : 1.0f;
+                const float aspect = (g_scaling == Scaling::Source ? srcW / srcH : 4.0f / 3.0f) * wide;
+                float h = std::min(static_cast<float>(outH), static_cast<float>(outW) / aspect);
+                if (g_scaling == Scaling::Integer43)
+                {
+                    // Whole multiples of the game's own line count (448 at 1x; the frame may be rendered larger).
+                    const float lines = srcH / static_cast<float>(std::max(1, static_cast<int>(srcH) / 448));
+                    const float k = std::floor(h / lines);
+                    if (k >= 1.0f)
+                        h = k * lines;
+                }
+                dstH = static_cast<int>(h);
+                dstW = static_cast<int>(h * aspect);
+            }
+        }
+
         void blitTexture(GLuint texture, uint32_t texWidth, uint32_t texHeight,
                          uint32_t srcX, uint32_t srcY, uint32_t srcWidth, uint32_t srcHeight, bool flipY)
         {
@@ -516,23 +549,7 @@ void main()
             const float srcH = static_cast<float>(std::clamp<uint32_t>(srcHeight, 1u, texHeight));
             int dstW = outW;
             int dstH = outH;
-            if (g_scaling != Scaling::Stretch)
-            {
-                // Widescreen frames (gs_widescreen.h) hold a 16:9 picture squeezed into the 4:3 frame.
-                const float wide = ps2x::widescreen::presentWide() ? 4.0f / 3.0f : 1.0f;
-                const float aspect = (g_scaling == Scaling::Source ? srcW / srcH : 4.0f / 3.0f) * wide;
-                float h = std::min(static_cast<float>(outH), static_cast<float>(outW) / aspect);
-                if (g_scaling == Scaling::Integer43)
-                {
-                    // Whole multiples of the game's own line count (448 at 1x; the frame may be rendered larger).
-                    const float lines = srcH / static_cast<float>(std::max(1, static_cast<int>(srcH) / 448));
-                    const float k = std::floor(h / lines);
-                    if (k >= 1.0f)
-                        h = k * lines;
-                }
-                dstH = static_cast<int>(h);
-                dstW = static_cast<int>(h * aspect);
-            }
+            fitPicture(srcW, srcH, outW, outH, dstW, dstH);
             glViewport((outW - dstW) / 2, (outH - dstH) / 2, dstW, dstH);
             const float u0 = static_cast<float>(srcX) / static_cast<float>(texWidth);
             const float v0 = static_cast<float>(srcY) / static_cast<float>(texHeight);
@@ -579,6 +596,12 @@ void main()
             }
             captureWindowIfRequested();
             SDL_GL_SwapWindow(g_window);
+#if defined(__EMSCRIPTEN__)
+            // Web build: the WebGL context lives on the browser's main thread and this thread renders through an
+            // offscreen back buffer (-sOFFSCREEN_FRAMEBUFFER); this thread never returns to the browser, so the
+            // frame is handed over explicitly.
+            emscripten_webgl_commit_frame();
+#endif
 
             // Without vsync the window keeps 60 frames/s itself, unless the runtime presents after each guest vertical
             // blank (ps2_runtime.cpp), which paces it already.
@@ -647,6 +670,23 @@ void main()
         SDL_Window *window() { return g_window; }
         SDL_GLContext glContext() { return g_glContext; }
         void setEventHook(EventHook hook) { g_eventHook = hook; }
+#if defined(__EMSCRIPTEN__)
+        void prepareOverlayOnlyTarget()
+        {
+            if (!g_webOverlayOnly)
+                return; // CPU renderer: the overlay draws over the blitted picture as on native
+            g_webOverlayDrew = true;
+            int w = 0;
+            int h = 0;
+            drawableSize(w, h);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glDisable(GL_SCISSOR_TEST);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glViewport(0, 0, w, h);
+            glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+        }
+#endif
         void armCapture()
         {
             g_captureArmed = true;
@@ -753,9 +793,12 @@ void main()
             g_glContext = nullptr;
         }
 #endif
-        if (!g_window || !g_glContext || !SDL_GL_MakeCurrent(g_window, g_glContext) || !createBlitPipeline())
+        const char *failedStep = !g_window ? "window" : !g_glContext ? "context"
+                                 : !SDL_GL_MakeCurrent(g_window, g_glContext) ? "make current"
+                                 : !createBlitPipeline() ? "blit shaders" : nullptr;
+        if (failedStep)
         {
-            std::fprintf(stderr, "[host:sdl3] GLES 3.0 window/context creation failed: %s\n", SDL_GetError());
+            std::fprintf(stderr, "[host:sdl3] GLES 3.0 window/context creation failed (%s): %s\n", failedStep, SDL_GetError());
             if (g_glContext)
                 SDL_GL_DestroyContext(g_glContext);
             if (g_window)
@@ -973,9 +1016,53 @@ void main()
                             GL_RGBA, GL_UNSIGNED_BYTE, rgba);
         }
         blitTexture(g_frameTex, texWidth, texHeight, 0u, 0u, srcWidth, srcHeight, false);
+#if defined(__EMSCRIPTEN__)
+        g_webWindowHasPicture = true; // opaque: covers the GPU renderer's canvas until presentTexture clears it
+#endif
         finishFrame(overlay, user);
     }
 
+#if defined(__EMSCRIPTEN__)
+    // The web build (docs/web-renderer-plan.md): WebGL has no shared contexts. The GS thread gets its own WebGL2
+    // context on an OffscreenCanvas it creates, so its GL calls run on that thread without proxying, and each
+    // finished frame reaches the page as an ImageBitmap (gs_gpu_backend.cpp posts it to Module.ps2xFrame).
+    // presentTexture() then shows the latest bitmap through the page canvas's (proxied) context.
+    bool gpuAvailable()
+    {
+        return g_glContext != nullptr &&
+               EM_ASM_INT({ return typeof OffscreenCanvas != "undefined" &&
+                                   typeof OffscreenCanvas.prototype.transferToImageBitmap == "function" ? 1 : 0; }) != 0;
+    }
+
+    bool gpuWorkerMakeCurrent()
+    {
+        static thread_local EMSCRIPTEN_WEBGL_CONTEXT_HANDLE ctx = 0;
+        if (!ctx)
+        {
+            EM_ASM({ GL.offscreenCanvases["ps2xgs"] = new OffscreenCanvas(640, 448); });
+            EmscriptenWebGLContextAttributes a;
+            emscripten_webgl_init_context_attributes(&a);
+            a.majorVersion = 2;
+            a.minorVersion = 0;
+            a.alpha = false;
+            a.depth = false;
+            a.stencil = false;
+            a.antialias = false;
+            a.preserveDrawingBuffer = false;
+            a.enableExtensionsByDefault = true;
+            a.proxyContextToMainThread = EMSCRIPTEN_WEBGL_CONTEXT_PROXY_DISALLOW;
+            a.renderViaOffscreenBackBuffer = false;
+            ctx = emscripten_webgl_create_context("#ps2xgs", &a);
+            if (ctx <= 0)
+            {
+                std::fprintf(stderr, "[host:sdl3] web: no WebGL2 context on an OffscreenCanvas for the GS thread\n");
+                ctx = 0;
+                return false;
+            }
+        }
+        return emscripten_webgl_make_context_current(ctx) == EMSCRIPTEN_RESULT_SUCCESS;
+    }
+#else
     bool gpuAvailable() { return g_glContext != nullptr; }
 
     bool gpuWorkerMakeCurrent()
@@ -998,6 +1085,7 @@ void main()
         }
         return true;
     }
+#endif
 
     void presentTexture(uint32_t glTexture,
                         uint32_t texWidth,
@@ -1014,8 +1102,55 @@ void main()
         {
             return;
         }
+#if defined(__EMSCRIPTEN__)
+        // glTexture names a texture of the GS thread's own context, which this one cannot see. That thread posts each
+        // frame to the page, which shows it on its own canvas (#screen, index.html) under this window's canvas as it
+        // arrives, without a GL call. Here: tell the page where the picture goes when that changes, and draw the
+        // debug UI on a transparent window, only while it shows something.
+        (void)glTexture;
+        (void)srcX;
+        (void)srcY;
+        (void)flipY;
+        int outW = 0;
+        int outH = 0;
+        drawableSize(outW, outH);
+        if (outW > 0 && outH > 0)
+        {
+            const float srcW = static_cast<float>(std::clamp<uint32_t>(srcWidth, 1u, std::max(1u, texWidth)));
+            const float srcH = static_cast<float>(std::clamp<uint32_t>(srcHeight, 1u, std::max(1u, texHeight)));
+            int dstW = outW;
+            int dstH = outH;
+            fitPicture(srcW, srcH, outW, outH, dstW, dstH);
+            static int s_placed[6] = {-1, -1, -1, -1, -1, -1};
+            const int place[6] = {(outW - dstW) / 2, (outH - dstH) / 2, dstW, dstH, outW * 4 + outH * 8192, g_smooth ? 1 : 0};
+            if (std::memcmp(place, s_placed, sizeof(place)) != 0)
+            {
+                std::memcpy(s_placed, place, sizeof(place));
+                MAIN_THREAD_ASYNC_EM_ASM({ if (Module.ps2xPlaceScreen) Module.ps2xPlaceScreen($0, $1, $2, $3, $4); },
+                                         static_cast<double>(place[0]) / outW, static_cast<double>(place[1]) / outH,
+                                         static_cast<double>(dstW) / outW, static_cast<double>(dstH) / outH, place[5]);
+            }
+        }
+        static bool s_overlayShown = true; // clear once at the start
+        g_webOverlayOnly = true;
+        g_webOverlayDrew = false;
+        if (overlay)
+            overlay(user);
+        const bool drew = g_webOverlayDrew;
+        if (drew || s_overlayShown || g_webWindowHasPicture)
+        {
+            if (!drew)
+                sdl3::prepareOverlayOnlyTarget(); // the overlay went away: leave the window transparent
+            SDL_GL_SwapWindow(g_window);
+            emscripten_webgl_commit_frame();
+        }
+        g_webOverlayOnly = false;
+        g_webWindowHasPicture = false;
+        s_overlayShown = drew;
+#else
         blitTexture(glTexture, texWidth, texHeight, srcX, srcY, srcWidth, srcHeight, flipY);
         finishFrame(overlay, user);
+#endif
     }
 
     bool writePng(const char *path, const uint8_t *rgba, int width, int height)

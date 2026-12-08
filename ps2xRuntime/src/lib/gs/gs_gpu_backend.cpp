@@ -16,12 +16,16 @@
 
 #include "ThreadNaming.h"
 #include "runtime/gs/gs_gpu_backend.h"
+#include "runtime/gs/gs_packed.h"
 
 #include "ps2_host_backend.h"
 #include "runtime/gs/ps2_gs_common.h"
 #include "runtime/gs/ps2_gs_memory.h"
 
 #include "runtime/ps2_gl.h"
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+#endif
 #if defined(__linux__)
 #include <pthread.h>
 #endif
@@ -50,6 +54,9 @@ namespace ps2x::perf
     std::atomic<uint64_t> latchWaitNs{0u}, latchWaitMaxNs{0u}, presentWaitNs{0u};
     // The window thread's wait for the backend mutex when it takes a picture, and its time holding it.
     std::atomic<uint64_t> hostLockWaitMaxNs{0u}, hostLockHoldMaxNs{0u};
+    // The game thread's wait for room in the GS command ring (the GS thread is behind), and the GS thread's time
+    // with nothing to do.
+    std::atomic<uint64_t> ringFullNs{0u}, gsIdleNs{0u};
 }
 
 namespace
@@ -88,7 +95,35 @@ namespace
         return scale;
     }
     constexpr uint32_t kTexFromSurface = 0x80000000u;
-    constexpr size_t kMaxTextures = 2048u;
+    // PS2X_GS_TEXN: most texture cache entries (default 2048).
+    size_t maxTextures()
+    {
+        static const size_t n = [] {
+            const char *v = std::getenv("PS2X_GS_TEXN");
+            return v ? std::max<size_t>(std::strtoul(v, nullptr, 10), 16u) : size_t{2048};
+        }();
+        return n;
+    }
+#define kMaxTextures maxTextures()
+    // Decoded textures are also limited by size. Paletted textures are keyed by the whole CLUT's content, so a scene that
+    // loads many palettes in a changing order (a battle when the camera turns) decodes a new copy of the same texture
+    // for each palette state; 2048 of them could be several GB of GL textures. On the web they live in the browser's
+    // GPU process, and with integrated graphics in system RAM: the whole PC locked up.
+    // PS2X_GS_TEXMB: texture cache budget in MB (default 256 on the web, 1024 elsewhere).
+    uint64_t textureBudgetBytes()
+    {
+        static const uint64_t b = [] {
+            const char *v = std::getenv("PS2X_GS_TEXMB");
+#if defined(__EMSCRIPTEN__)
+            const uint64_t mb = 256u;
+#else
+            const uint64_t mb = 1024u;
+#endif
+            return (v ? std::max<uint64_t>(std::strtoull(v, nullptr, 10), 8u) : mb) << 20u;
+        }();
+        return b;
+    }
+#define kTextureBudgetBytes textureBudgetBytes()
 
     std::atomic<GSGpuBackend *> g_active{nullptr};
 
@@ -474,6 +509,7 @@ namespace
         int32_t surface;
         int32_t depth;   // depth surface or -1
         uint32_t texId;  // 0 = untextured; kTexFromSurface | id samples color surface `id`
+        uint32_t clutId; // texId holds palette indexes (GL_R8) and this 256x1 texture their colours; 0 = none
         int32_t topology; // 0 triangles, 1 lines
         int32_t scissor[4]; // x0, y0, x1, y1 inclusive, clipped to the surface
         // Fixed function.
@@ -513,6 +549,7 @@ namespace
         uint32_t id = 0u;
         bool depth = false;
         std::vector<uint32_t> pixels;
+        std::vector<uint8_t> indexes;            // UploadTexture: palette indexes instead of pixels (a GL_R8 texture)
         std::vector<std::vector<uint32_t>> mips; // UploadTexture: levels 1.. (whole)
         uint32_t hd = 0u;                        // UploadTexture: hdPixels holds the texture at this scale (a glyph)
         std::vector<uint32_t> hdPixels;
@@ -543,6 +580,8 @@ namespace
         uint64_t rtTextures = 0; // draws sampling a GL render target directly
         uint64_t discardedTiles = 0, skippedRefreshTiles = 0, deferredResolved = 0;
         uint64_t texHashHits = 0; // stale textures whose bytes had not changed
+        uint64_t texVariantHits = 0; // stale textures whose bytes matched an earlier content still in GL
+        uint64_t indexTextures = 0, paletteUploads = 0, palettesCached = 0; // decodes kept as palette indexes; palettes uploaded, cached
         uint64_t hdGlyphs = 0;    // glyph textures replaced by high-resolution ones
         // Native memory model: uploads copied straight into render targets, textures sampled from a sub-area of one,
         // and the cases that still had to write GL pixels back to local memory (should stay 0).
@@ -611,10 +650,50 @@ namespace
         uint64_t lastUse = 0u;
         uint32_t decodedW = 0u; // decoded extent, from texel (0,0)
         uint32_t decodedH = 0u;
+        uint64_t glBytes = 0u;     // size of its GL texture (all levels)
         uint64_t contentHash = 0u; // of the texture's local-memory pages when decoded
         bool hashValid = false;
+        bool indexes = false; // a GL_R8 texture of palette indexes (the draw looks the colours up in a palette texture)
         GSGpuBackend::PageSet pages;
+        // Earlier contents of the same local memory, still in GL: games stream several textures through one
+        // area every frame, and one that comes back is reused instead of decoded and uploaded again.
+        struct Variant
+        {
+            uint32_t id;
+            uint32_t decodedW, decodedH;
+            uint64_t glBytes, contentHash, lastUse;
+        };
+        std::vector<Variant> variants;
     };
+    constexpr size_t kMaxTexVariants = 6u;
+
+    // PS2X_GS_PALETTE=0: indexed textures decoded to colours once per palette instead of kept as indexes that the
+    // shader looks up in a palette texture. Needs the shader variants (PS2X_GS_VARIANTS).
+    bool paletteLookupEnabled()
+    {
+        static const bool on = [] {
+            const char *p = std::getenv("PS2X_GS_PALETTE");
+            const char *v = std::getenv("PS2X_GS_VARIANTS");
+            return (p == nullptr || std::strcmp(p, "0") != 0) && (v == nullptr || std::strcmp(v, "0") != 0);
+        }();
+        return on;
+    }
+
+    struct PaletteKey
+    {
+        uint64_t clutGen = 0u, mode = 0u;
+        bool operator==(const PaletteKey &o) const { return clutGen == o.clutGen && mode == o.mode; }
+    };
+    struct PaletteKeyHash
+    {
+        size_t operator()(const PaletteKey &k) const { return std::hash<uint64_t>{}(k.clutGen * 0x9E3779B97F4A7C15ull ^ k.mode); }
+    };
+    struct PaletteEntry
+    {
+        uint32_t id = 0u;
+        uint64_t lastUse = 0u;
+    };
+    constexpr size_t kMaxPalettes = 1024u;
 
     // PS2X_GS_DEFER: bit 0 color, bit 1 depth deferred overwrite tracking (default 3).
     int g_deferMask = 3;
@@ -655,6 +734,8 @@ namespace
     // light slides the step edges over lit surfaces (characters) as moving contour lines. 0 = exact 5-bit output.
     bool g_highColor = true;
     bool g_options_stats = false; // mirror of PS2X_GS_STATS for the recorder
+    // Timers that only feed the PS2X_GS_STATS report: a clock read is a call into JavaScript on the web.
+    uint64_t statNs() { return g_options_stats ? nowNs() : 0u; }
 
     const char *threadName()
     {
@@ -712,6 +793,7 @@ struct GSGpuBackend::Recorder
     std::unordered_map<uint64_t, int32_t> surfaceIndex;
     std::vector<Command> cmds;
     std::vector<GpuVertex> verts;
+    std::vector<GpuVertex> runVerts; // recordRun(): a run's vertices before its checks pass
     bool lastDrawMergeable = false;
     // Without framebuffer fetch an accurate draw's primitives must not overlap (each pixel reads the destination
     // as it was before the draw). Its triangles are kept here so that a new one is tested against them exactly:
@@ -819,11 +901,15 @@ struct GSGpuBackend::Recorder
     uint64_t genCounter = 1u;
 
     std::unordered_map<TexKey, TexEntry, TexKeyHash> textures;
+    uint64_t textureBytes = 0u; // sum of glBytes
     // The last triangle's draw state and what record() derived from it.
     bool fastValid = false;
     GSDrawState fastState{};
     DrawState fastDs{};
     TexEntry *fastTex = nullptr; // map nodes do not move
+    // cmds[fastCmdIndex] is a draw whose state equals fastDs (record() sets it after every push or merge; a flush
+    // clears lastDrawMergeable, so a stale index is never consulted): saves comparing the whole DrawState per triangle.
+    size_t fastCmdIndex = SIZE_MAX;
     TexEntry *lastTex = nullptr; // set by textureFor()
     uint64_t fastGen = 0u, fastClutGen = 0u;
     uint32_t nextTexId = 1u;
@@ -834,6 +920,11 @@ struct GSGpuBackend::Recorder
     std::array<uint16_t, 512> clut{}; // mirror of GSLocalMemory::m_clut
     uint64_t clutGen = 0u;
     std::vector<uint32_t> clutRect;
+    // Palette textures of indexed textures kept as indexes (TexEntry::indexes), by CLUT content and lookup mode.
+    std::unordered_map<PaletteKey, PaletteEntry, PaletteKeyHash> palettes;
+    PaletteKey lastPaletteKey{};
+    uint32_t lastPaletteId = 0u;
+    bool lastPaletteValid = false;
 
     GSTransferCommand transfer{};
     bool hostTransferActive = false;
@@ -861,6 +952,9 @@ struct GSGpuBackend::Recorder
         pageGen.fill(0u);
         genCounter = 1u;
         textures.clear();
+        textureBytes = 0u;
+        palettes.clear();
+        lastPaletteValid = false;
         fastValid = false;
         lastTex = fastTex = nullptr;
         clutCbp.fill(0u);
@@ -919,7 +1013,7 @@ struct GSGpuBackend::Recorder
             syncHook(pages);
             syncCause.clear();
         }
-        const uint64_t t0 = nowNs();
+        const uint64_t t0 = statNs();
         mem.ReadRectRaw(s.psm, s.bp, s.bw, x, y, w, h, c.pixels);
         if (s.depth)
         {
@@ -937,7 +1031,7 @@ struct GSGpuBackend::Recorder
         if (trace())
             std::fprintf(stderr, "[gs:gpu:trace] refresh surface=%d %s bp=%u bw=%u psm=0x%x rect=(%u,%u %ux%u) cause=%s\n",
                          id, s.depth ? "depth" : "color", s.bp, s.bw, s.psm, x, y, w, h, refreshCause);
-        stats.nsRefresh += nowNs() - t0;
+        stats.nsRefresh += statNs() - t0;
         surfaces[static_cast<size_t>(id)].refreshPx += static_cast<uint64_t>(w) * h;
         if (g_options_stats)
             refreshByCause[refreshCause] += static_cast<uint64_t>(w) * h;
@@ -998,11 +1092,6 @@ struct GSGpuBackend::Recorder
         }
         if (!s.staleMaybe)
             return;
-        if (s.stale.none())
-        {
-            s.staleMaybe = false;
-            return;
-        }
         const PageDims dims = pageDims(s.psm);
         const int32_t maxX = static_cast<int32_t>(s.width) - 1;
         const int32_t maxY = static_cast<int32_t>(s.height) - 1;
@@ -1021,6 +1110,12 @@ struct GSGpuBackend::Recorder
         if (cacheable && s.freshGen == tileGen && c0 >= s.freshBox[0] && r0 >= s.freshBox[1] && c1 <= s.freshBox[2] &&
             r1 <= s.freshBox[3])
             return;
+        // After the cached box: scanning the 1024 tile bits per primitive was 4% of the GS thread in battle.
+        if (s.stale.none())
+        {
+            s.staleMaybe = false;
+            return;
+        }
         const uint64_t genBefore = tileGen;
         refreshCause = cause;
         for (uint32_t row = r0; row <= r1; ++row)
@@ -1622,17 +1717,92 @@ struct GSGpuBackend::Recorder
         return s;
     }
 
-    uint32_t textureFor(GSLocalMemory &mem, const GSDrawState &st, uint32_t needW, uint32_t needH)
+    // Indexed textures without mipmaps are kept as indexes: one decode and upload serves every palette.
+    static bool usesPaletteLookup(const GSDrawState &st, uint32_t mips)
+    {
+        return mips == 0u && isIndexedPsm(st.context.tex0.psm) && paletteLookupEnabled();
+    }
+
+    // The texture of a draw; clutId is its palette texture when it holds indexes, else 0.
+    uint32_t textureFor(GSLocalMemory &mem, const GSDrawState &st, uint32_t needW, uint32_t needH, uint32_t &clutId)
+    {
+        const uint32_t id = textureForEntry(mem, st, needW, needH);
+        clutId = lastTex && lastTex->indexes ? paletteFor(mem, st) : 0u;
+        return id;
+    }
+
+    uint32_t paletteFor(GSLocalMemory &mem, const GSDrawState &st)
+    {
+        const GSTex0Reg &tex = st.context.tex0;
+        PaletteKey key;
+        key.clutGen = clutGen;
+        key.mode = static_cast<uint64_t>(tex.cpsm & 0x3Fu) | (static_cast<uint64_t>(tex.csm & 1u) << 6u) |
+                   (static_cast<uint64_t>(tex.csa & 0x1Fu) << 7u) |
+                   (static_cast<uint64_t>(tex.psm == GS_PSM_T8 || tex.psm == GS_PSM_T8H ? 1u : 0u) << 12u);
+        if (tex.cpsm != GS_PSM_CT32)
+            key.mode |= (static_cast<uint64_t>(st.texa.ta0) << 16u) | (static_cast<uint64_t>(st.texa.ta1) << 24u) |
+                        (static_cast<uint64_t>(st.texa.aem ? 1u : 0u) << 32u);
+        if (lastPaletteValid && key == lastPaletteKey)
+            return lastPaletteId;
+        auto it = palettes.find(key);
+        if (it == palettes.end())
+        {
+            if (palettes.size() >= kMaxPalettes)
+            {
+                // The least recently used half (draws recorded so far replay before their deletion).
+                std::vector<std::pair<uint64_t, PaletteKey>> order;
+                order.reserve(palettes.size());
+                for (const auto &[k, e] : palettes)
+                    order.emplace_back(e.lastUse, k);
+                std::sort(order.begin(), order.end(), [](const auto &l, const auto &r) { return l.first < r.first; });
+                for (size_t i = 0; i < order.size() / 2u; ++i)
+                {
+                    const auto victim = palettes.find(order[i].second);
+                    deleteGlTexture(victim->second.id);
+                    palettes.erase(victim);
+                }
+                fastValid = false;
+                lastPaletteValid = false;
+            }
+            PaletteEntry e;
+            e.id = nextTexId++;
+            if (nextTexId == 0u)
+                nextTexId = 1u;
+            Command c;
+            c.type = Command::Type::UploadTexture;
+            c.id = e.id;
+            c.w = c.fullW = 256u;
+            c.h = c.fullH = 1u;
+            c.pixels.resize(256u);
+            mem.BuildPalette(st, c.pixels.data());
+            push(std::move(c));
+            ++stats.paletteUploads;
+            it = palettes.emplace(key, e).first;
+            stats.palettesCached = palettes.size();
+        }
+        it->second.lastUse = ++useCounter;
+        lastPaletteKey = key;
+        lastPaletteId = it->second.id;
+        lastPaletteValid = true;
+        return it->second.id;
+    }
+
+    uint32_t textureForEntry(GSLocalMemory &mem, const GSDrawState &st, uint32_t needW, uint32_t needH)
     {
         const uint32_t mips = mipLevels(st);
-        if (mips != 0u)
+        // Up to 512x512 the whole texture at once: a mesh walking over a partly decoded one decoded it again
+        // ("grow") several times, and each decode is also a GL upload.
+        if (mips != 0u || st.textureWidth * st.textureHeight <= 512u * 512u)
         {
             needW = st.textureWidth;
             needH = st.textureHeight;
         }
         const GSTex0Reg &tex = st.context.tex0;
-        const bool indexed = isIndexedPsm(tex.psm);
-        const bool texaMatters = indexed ? (tex.cpsm != GS_PSM_CT32) : (tex.psm != GS_PSM_CT32 && tex.psm != GS_PSM_Z32);
+        const bool lookup = usesPaletteLookup(st, mips);
+        const bool indexed = isIndexedPsm(tex.psm) && !lookup; // the CLUT is part of the decoded colours
+        const bool texaMatters = lookup ? false
+                                 : indexed ? (tex.cpsm != GS_PSM_CT32)
+                                           : (tex.psm != GS_PSM_CT32 && tex.psm != GS_PSM_Z32);
         TexKey key;
         key.a = static_cast<uint64_t>(tex.tbp0 & 0x3FFFu) |
                 (static_cast<uint64_t>(tex.tbw & 0x3Fu) << 14u) |
@@ -1648,6 +1818,8 @@ struct GSGpuBackend::Recorder
                     (static_cast<uint64_t>(st.texa.aem ? 1u : 0u) << 16u);
         if (indexed)
             key.b |= clutGen << 17u;
+        if (lookup)
+            key.b = 1ull << 63u;
         if (mips != 0u)
         {
             key.m1 = st.context.miptbp1;
@@ -1657,12 +1829,13 @@ struct GSGpuBackend::Recorder
         auto it = textures.find(key);
         if (it == textures.end())
         {
-            if (textures.size() >= kMaxTextures)
+            if (textures.size() >= kMaxTextures || textureBytes > kTextureBudgetBytes)
                 evictTextures();
             TexEntry entry;
             entry.id = nextTexId++;
             if (nextTexId == 0u)
                 nextTexId = 1u;
+            entry.indexes = lookup;
             markRect(entry.pages, tex.psm, tex.tbp0, tex.tbw, 0u, 0u, st.textureWidth, st.textureHeight);
             for (uint32_t l = 1u; l <= mips; ++l)
             {
@@ -1695,15 +1868,27 @@ struct GSGpuBackend::Recorder
                 // Games re-upload textures every frame: unchanged bytes need no new decode.
                 if (syncHook)
                     syncForRead(entry.pages, stats.nativeFallbackTexture);
-                if (entry.hashValid && hashPages(vram, entry.pages) == entry.contentHash)
+                const uint64_t hash = entry.hashValid ? hashPages(vram, entry.pages) : 0u;
+                if (entry.hashValid && hash == entry.contentHash)
                 {
                     entry.decodedAt = genCounter;
                     ++stats.texHashHits;
                 }
+                else if (entry.hashValid && swapToVariant(entry, hash, needW, needH))
+                {
+                    entry.decodedAt = genCounter;
+                    entry.lastUse = ++useCounter;
+                    ++stats.texVariantHits;
+                    if (&entry == fastTex)
+                        fastValid = false; // the fast path's DrawState holds the old texture id
+                }
                 else
                 {
                     noteDecode(st, staleReason(entry));
-                    decode(mem, st, entry, std::max(needW, entry.decodedW), std::max(needH, entry.decodedH));
+                    const uint32_t w = std::max(needW, entry.decodedW), h = std::max(needH, entry.decodedH);
+                    if (entry.hashValid)
+                        keepAsVariant(entry);
+                    decode(mem, st, entry, w, h);
                     return entry.id;
                 }
             }
@@ -1772,6 +1957,14 @@ struct GSGpuBackend::Recorder
         c.h = std::min<uint32_t>(h, c.fullH);
         entry.decodedW = c.w;
         entry.decodedH = c.h;
+        {
+            // GL size (UploadTexture allocates the full size; mipmaps add up to a third).
+            uint64_t bytes = static_cast<uint64_t>(c.fullW) * c.fullH * (entry.indexes ? 1u : 4u);
+            if (mipLevels(st) != 0u)
+                bytes += bytes / 3u;
+            textureBytes = textureBytes - entry.glBytes + bytes;
+            entry.glBytes = bytes;
+        }
         if (syncHook)
         {
             if (g_options_stats)
@@ -1784,8 +1977,14 @@ struct GSGpuBackend::Recorder
             syncForRead(entry.pages, stats.nativeFallbackTexture);
             syncCause.clear();
         }
-        const uint64_t t0 = nowNs();
-        mem.DecodeTextureRgba(st, c.w, c.h, c.pixels);
+        const uint64_t t0 = statNs();
+        if (entry.indexes)
+        {
+            mem.DecodeTextureIndices(st, c.w, c.h, c.indexes);
+            ++stats.indexTextures;
+        }
+        else
+            mem.DecodeTextureRgba(st, c.w, c.h, c.pixels);
         if (glyphs && hdGlyph(*glyphs, c.pixels, c.hdPixels))
         {
             c.hd = glyphs->scale;
@@ -1798,7 +1997,7 @@ struct GSGpuBackend::Recorder
         }
         entry.contentHash = hashPages(vram, entry.pages);
         entry.hashValid = vram != nullptr;
-        stats.nsDecode += nowNs() - t0;
+        stats.nsDecode += statNs() - t0;
         if (trace())
             std::fprintf(stderr, "[gs:gpu:trace] decode tex id=%u tbp0=%u tbw=%u psm=0x%x size=%ux%u cpsm=0x%x csa=%u clutGen=%llu\n",
                          entry.id, st.context.tex0.tbp0, st.context.tex0.tbw, st.context.tex0.psm, c.w, c.h,
@@ -1811,6 +2010,54 @@ struct GSGpuBackend::Recorder
         push(std::move(c));
     }
 
+    // Makes the variant with this content current (the current one becomes a variant). False when there is none
+    // that covers the needed extent.
+    bool swapToVariant(TexEntry &entry, uint64_t hash, uint32_t needW, uint32_t needH)
+    {
+        for (TexEntry::Variant &v : entry.variants)
+            if (v.contentHash == hash && v.decodedW >= needW && v.decodedH >= needH)
+            {
+                const TexEntry::Variant old{entry.id, entry.decodedW, entry.decodedH, entry.glBytes, entry.contentHash,
+                                            entry.lastUse};
+                entry.id = v.id;
+                entry.decodedW = v.decodedW;
+                entry.decodedH = v.decodedH;
+                entry.glBytes = v.glBytes;
+                entry.contentHash = v.contentHash;
+                v = old;
+                return true;
+            }
+        return false;
+    }
+
+    // Before a decode replaces the entry's content: its GL texture stays as a variant under its id and the entry
+    // gets a new one. The least recently used variant goes when there are too many.
+    void keepAsVariant(TexEntry &entry)
+    {
+        if (entry.variants.size() >= kMaxTexVariants)
+        {
+            auto lru = std::min_element(entry.variants.begin(), entry.variants.end(),
+                                        [](const auto &a, const auto &b) { return a.lastUse < b.lastUse; });
+            deleteGlTexture(lru->id);
+            textureBytes -= lru->glBytes;
+            entry.variants.erase(lru);
+        }
+        entry.variants.push_back({entry.id, entry.decodedW, entry.decodedH, entry.glBytes, entry.contentHash, entry.lastUse});
+        entry.id = nextTexId++;
+        if (nextTexId == 0u)
+            nextTexId = 1u;
+        entry.glBytes = 0u; // counted in the variant; decode() adds the new texture
+        entry.decodedW = entry.decodedH = 0u;
+    }
+
+    void deleteGlTexture(uint32_t id)
+    {
+        Command c;
+        c.type = Command::Type::DeleteTexture;
+        c.id = id;
+        push(std::move(c));
+    }
+
     void evictTextures()
     {
         fastValid = false;
@@ -1820,14 +2067,18 @@ struct GSGpuBackend::Recorder
         for (const auto &[key, entry] : textures)
             order.emplace_back(entry.lastUse, key);
         std::sort(order.begin(), order.end(), [](const auto &l, const auto &r) { return l.first < r.first; });
+        // Least recently used first: a quarter of them, and on until the GL textures fit in 3/4 of the budget.
         const size_t evict = textures.size() / 4u;
-        for (size_t i = 0; i < evict; ++i)
+        for (size_t i = 0; i < order.size() && (i < evict || textureBytes > kTextureBudgetBytes / 4u * 3u); ++i)
         {
             const auto it = textures.find(order[i].second);
-            Command c;
-            c.type = Command::Type::DeleteTexture;
-            c.id = it->second.id;
-            push(std::move(c));
+            textureBytes -= it->second.glBytes;
+            deleteGlTexture(it->second.id);
+            for (const TexEntry::Variant &v : it->second.variants)
+            {
+                textureBytes -= v.glBytes;
+                deleteGlTexture(v.id);
+            }
             textures.erase(it);
         }
     }
@@ -2493,10 +2744,15 @@ struct GSGpuBackend::Recorder
         ensureFresh(mem, color, bx0, by0, bx1, by1, "draw", colorDeferred);
         if (depth >= 0)
             ensureFresh(mem, depth, bx0, by0, bx1, by1, "draw-depth", depthDeferred);
+        // ds is still the fastDs the last draw command was built from (not rebuilt, no other texture).
+        bool dsIsLastFast = fast;
         if (textured)
         {
             uint32_t needW = 0u, needH = 0u;
-            textureExtent(batch, sprite, needW, needH);
+            // needW/needH never exceed the texture size: a fully decoded texture needs no extent (per triangle).
+            const bool fullTex = fast && fastTex->decodedW >= st.textureWidth && fastTex->decodedH >= st.textureHeight;
+            if (!fullTex)
+                textureExtent(batch, sprite, needW, needH);
             if (fast && fastTex->checkedAt == genCounter && needW <= fastTex->decodedW && needH <= fastTex->decodedH &&
                 !(writerHasBox && (currentWriterPages() & fastTex->pages).any()))
             {
@@ -2505,16 +2761,20 @@ struct GSGpuBackend::Recorder
             }
             else if (uint32_t offX = 0u, offY = 0u; true)
             {
+                dsIsLastFast = false;
+                if (fullTex)
+                    textureExtent(batch, sprite, needW, needH);
                 if (const int32_t rt = renderTargetTexture(mem, st, needW, needH, offX, offY); rt >= 0)
                 {
                     lastTex = nullptr;
                     ds.texId = kTexFromSurface | static_cast<uint32_t>(rt);
+                    ds.clutId = 0u;
                     ds.uf[2][2] = 1.0f;
                     ds.uf[2][3] = static_cast<float>(offX);
                     ds.uf[1][3] = static_cast<float>(offY);
                 }
                 else
-                    ds.texId = textureFor(mem, st, needW, needH);
+                    ds.texId = textureFor(mem, st, needW, needH, ds.clutId);
             }
         }
         if (syncHook) // authoritative: these tiles are now ahead of local memory
@@ -2542,7 +2802,7 @@ struct GSGpuBackend::Recorder
         const uint32_t added = static_cast<uint32_t>(verts.size() - firstVertex);
         const bool mergeable = ds.afail == 0;
         if (lastDrawMergeable && !cmds.empty() && cmds.back().type == Command::Type::Draw &&
-            std::memcmp(&cmds.back().draw, &ds, sizeof(ds)) == 0 &&
+            ((dsIsLastFast && fastCmdIndex == cmds.size() - 1u) || std::memcmp(&cmds.back().draw, &ds, sizeof(ds)) == 0) &&
             cmds.back().first + cmds.back().count == firstVertex)
         {
             Command &last = cmds.back();
@@ -2563,6 +2823,7 @@ struct GSGpuBackend::Recorder
             }
             if (merge)
             {
+                fastCmdIndex = fastValid ? cmds.size() - 1u : SIZE_MAX;
                 last.count += added;
                 last.box[0] = std::min(last.box[0], bx0);
                 last.box[1] = std::min(last.box[1], by0);
@@ -2581,12 +2842,135 @@ struct GSGpuBackend::Recorder
         c.box[2] = bx1;
         c.box[3] = by1;
         cmds.push_back(std::move(c));
+        fastCmdIndex = fastValid ? cmds.size() - 1u : SIZE_MAX;
         lastDrawMergeable = mergeable;
         openTris.clear();
         openTrisOk = ds.accurate && isTriangle && added == 3u;
         if (openTrisOk)
             openTris.push_back(makeTri(&verts[firstVertex]));
         ++stats.draws;
+    }
+
+    // The rest of a triangle run whose first triangle record() just took: when that left the fast state in place, all
+    // `count` triangles (3 GSVertex each, unaligned bytes) join the last draw command at once. The checks record()
+    // makes per triangle run once over the run's box, which holds every triangle's box: the writer box, freshness
+    // and GPU-dirty tiles come out as record() would leave them after the last triangle (dirty and fresh may cover a
+    // few more tiles between the triangles; those are made fresh first, so local memory and GL agree on them).
+    // Returns false, having changed nothing that matters, when record() must take the triangles one by one.
+    bool recordRun(GSLocalMemory &mem, const GSPrimitiveBatch &batch, const uint8_t *vertices, uint32_t count)
+    {
+        const GSDrawState &st = batch.state;
+        auto fastNow = [&]
+        {
+            return fastValid && !hostTransferActive && genCounter == fastGen && clutGen == fastClutGen &&
+                   fastDs.surface == writerColor && fastDs.depth == writerDepth && transferDirty.none() &&
+                   lastDrawMergeable && !cmds.empty() && fastCmdIndex == cmds.size() - 1u &&
+                   cmds.back().type == Command::Type::Draw && cmds.back().first + cmds.back().count == verts.size();
+        };
+        if (count == 0u || g_dumpFbp >= 0 || g_dumping.load(std::memory_order_relaxed) || !syncHook || !fastNow() ||
+            (fastDs.accurate && !g_fbFetch.load(std::memory_order_relaxed)))
+            return false;
+        const GSContext &ctx = st.context;
+        if (((ctx.test >> 17) & 3u) == 0u || !(st.prim.type == GS_PRIM_TRIANGLE || st.prim.type == GS_PRIM_TRISTRIP ||
+                                               st.prim.type == GS_PRIM_TRIFAN))
+            return false;
+        const bool textured = st.prim.tme;
+        if (textured && (!fastTex || fastTex->decodedW < st.textureWidth || fastTex->decodedH < st.textureHeight))
+            return false;
+        const DrawState &ds = fastDs;
+        const int32_t color = ds.surface;
+        const int32_t depth = ds.depth;
+        const float ofx = static_cast<float>(ctx.xyoffset.ofx >> 4);
+        const float ofy = static_cast<float>(ctx.xyoffset.ofy >> 4);
+
+        runVerts.resize(static_cast<size_t>(count) * 3u);
+        int32_t cmdBox[4] = {INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN};  // as record() merges boxes
+        int32_t drawBox[4] = {INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN}; // triangles inside the scissor only
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            GSVertex v3[3];
+            std::memcpy(static_cast<void *>(v3), vertices + i * 3u * sizeof(GSVertex), sizeof(v3));
+            float minX = 1.0e30f, minY = 1.0e30f, maxX = -1.0e30f, maxY = -1.0e30f;
+            for (int k = 0; k < 3; ++k)
+            {
+                const GSVertex &v = v3[k];
+                GpuVertex g{v.x - ofx + 0.5f, v.y - ofy + 0.5f, static_cast<float>(v.z), v.r, v.g, v.b, v.a,
+                            0.0f, 0.0f, 1.0f, v.fog, {}};
+                if (textured)
+                {
+                    if (st.prim.fst)
+                    {
+                        g.s = static_cast<float>(v.u);
+                        g.t = static_cast<float>(v.v);
+                    }
+                    else
+                    {
+                        g.s = v.s;
+                        g.t = v.t;
+                        g.q = v.q;
+                    }
+                }
+                runVerts[i * 3u + static_cast<uint32_t>(k)] = g;
+                minX = std::min(minX, g.x);
+                minY = std::min(minY, g.y);
+                maxX = std::max(maxX, g.x);
+                maxY = std::max(maxY, g.y);
+            }
+            const int32_t bx0 = std::max(ds.scissor[0], static_cast<int32_t>(std::floor(minX)));
+            const int32_t by0 = std::max(ds.scissor[1], static_cast<int32_t>(std::floor(minY)));
+            const int32_t bx1 = std::min(ds.scissor[2], static_cast<int32_t>(std::ceil(maxX)));
+            const int32_t by1 = std::min(ds.scissor[3], static_cast<int32_t>(std::ceil(maxY)));
+            cmdBox[0] = std::min(cmdBox[0], bx0);
+            cmdBox[1] = std::min(cmdBox[1], by0);
+            cmdBox[2] = std::max(cmdBox[2], bx1);
+            cmdBox[3] = std::max(cmdBox[3], by1);
+            if (bx0 <= bx1 && by0 <= by1)
+            {
+                drawBox[0] = std::min(drawBox[0], bx0);
+                drawBox[1] = std::min(drawBox[1], by0);
+                drawBox[2] = std::max(drawBox[2], bx1);
+                drawBox[3] = std::max(drawBox[3], by1);
+            }
+        }
+        const bool anyDrawn = drawBox[0] <= drawBox[2];
+
+        // growBox() as record() calls it per triangle. Left grown when the run falls back below: record() then grows
+        // it no further, and the box only ever covers pixels these triangles draw.
+        if (anyDrawn)
+        {
+            growBox(static_cast<float>(drawBox[0]), static_cast<float>(drawBox[1]), static_cast<float>(drawBox[2]),
+                    static_cast<float>(drawBox[3]), ds);
+            ensureFresh(mem, color, drawBox[0], drawBox[1], drawBox[2], drawBox[3], "draw");
+            if (depth >= 0)
+                ensureFresh(mem, depth, drawBox[0], drawBox[1], drawBox[2], drawBox[3], "draw-depth");
+        }
+        if (depth >= 0 && ds.depthWrite)
+            writerDepthWrites = true;
+        // A refresh may have replayed the commands or moved a generation: then the one-by-one path decides.
+        const bool texOk = !textured || (fastTex->checkedAt == genCounter &&
+                                         !(writerHasBox && (currentWriterPages() & fastTex->pages).any()));
+        if (!fastNow() || !texOk)
+            return false;
+        if (textured)
+        {
+            fastTex->lastUse = ++useCounter;
+            stats.texHits += count;
+        }
+        if (anyDrawn)
+        {
+            markGpuDirty(color, drawBox[0], drawBox[1], drawBox[2], drawBox[3]);
+            if (depth >= 0 && ds.depthWrite)
+                markGpuDirty(depth, drawBox[0], drawBox[1], drawBox[2], drawBox[3]);
+        }
+        verts.insert(verts.end(), runVerts.begin(), runVerts.end());
+        Command &last = cmds.back();
+        last.count += count * 3u;
+        last.box[0] = std::min(last.box[0], cmdBox[0]);
+        last.box[1] = std::min(last.box[1], cmdBox[1]);
+        last.box[2] = std::max(last.box[2], cmdBox[2]);
+        last.box[3] = std::max(last.box[3], cmdBox[3]);
+        stats.prims += count;
+        return true;
     }
 
     void pushQuad(GpuVertex base, float x0, float y0, float x1, float y1, float s0, float t0, float s1, float t1)
@@ -2735,6 +3119,9 @@ precision highp sampler2D;
 #endif
 uniform sampler2D uTex;
 uniform sampler2D uDst;
+#ifdef PALETTE
+uniform sampler2D uClut; // 256 x 1: the colours of the indexes uTex holds (in red)
+#endif
 ivec2 gSub = ivec2(0); // where inside its SCALE x SCALE block a render-target texel is read (nearest sampling)
 uniform ivec4 uI[10];
 uniform vec4 uF[3];
@@ -2774,7 +3161,11 @@ ivec4 fetchTexel(int u, int v)
 #endif
     if (uF[2].z > 0.5) // a render target: the texture may start inside it, at (uF[2].w, uF[1].w)
         at = (at + ivec2(int(uF[2].w), int(uF[1].w))) * SCALE + gSub;
+#ifdef PALETTE
+    ivec4 t = ivec4(texelFetch(uClut, ivec2(int(texelFetch(uTex, at, 0).r * 255.0 + 0.5), 0), 0) * 255.0 + 0.5);
+#else
     ivec4 t = ivec4(texelFetch(uTex, at, 0) * 255.0 + 0.5);
+#endif
     if (uF[2].z > 0.5) // a render target: alpha stored as min(A, 128) / 128
         t.a = (t.a * 128 + 127) / 255;
     return t;
@@ -3175,7 +3566,15 @@ struct GSGpuBackend::Replayer
         GLuint tex = 0u;
         uint32_t w = 0u, h = 0u; // as allocated
         uint32_t hd = 0u;        // a high-resolution glyph at this scale (Command::hd); 0 = texel for texel
+        bool mipped = false;     // levels above 0 allocated (GL_TEXTURE_MAX_LEVEL set)
+        bool r8 = false;         // GL_R8 palette indexes
     };
+    // GL textures of deleted entries, by size, for the next texture of that size: battles replace hundreds of textures a
+    // second (palette changes), and allocating and freeing them made the browser's GPU process grow without bound.
+    std::unordered_map<uint64_t, std::vector<GLuint>> texturePool;
+    uint64_t texturePoolBytes = 0u;
+    static constexpr uint64_t kTexturePoolMaxBytes = 64ull << 20;
+    static uint64_t poolKey(uint32_t w, uint32_t h, bool r8) { return (static_cast<uint64_t>(w) << 32u) | h | (r8 ? 1ull << 31u : 0u); }
 
     bool initialized = false;
     bool failed = false;
@@ -3231,9 +3630,50 @@ struct GSGpuBackend::Replayer
         glBindFramebuffer(GL_FRAMEBUFFER, fboFor(c.surface, -1));
         glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLint>(c.x * kScale), static_cast<GLint>(c.y * kScale),
                             static_cast<GLsizei>(c.w * kScale), static_cast<GLsizei>(c.h * kScale));
+#if defined(__EMSCRIPTEN__)
+        postFrameToPage(fboFor(c.surface, -1), c.x * kScale, c.y * kScale, c.w * kScale, c.h * kScale);
+#endif
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         ++slot.serial;
     }
+
+#if defined(__EMSCRIPTEN__)
+    // Web build (docs/web-renderer-plan.md): this context lives on an OffscreenCanvas of the GS thread, which never
+    // returns to the browser, so the canvas is never shown by itself. Each snapshot also goes into the canvas
+    // (flipped: an ImageBitmap's first row is its top, and it should match the slot texture's row 0) and out to the
+    // page as an ImageBitmap; host_sdl3.cpp's presentTexture() shows the latest one.
+    void postFrameToPage(GLuint srcFbo, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+    {
+        EM_ASM({
+            var c = GL.currentContext.GLctx.canvas;
+            if (c.width != $0 || c.height != $1) { c.width = $0; c.height = $1; }
+        }, w, h);
+        // No glIsEnabled/glGetBooleanv to restore the state afterwards: in WebGL each is a synchronous round trip
+        // (a fifth of this thread's time in a 3D scene), and every command the replayer runs sets its own scissor
+        // and color mask.
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, srcFbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        glBlitFramebuffer(static_cast<GLint>(x), static_cast<GLint>(y), static_cast<GLint>(x + w), static_cast<GLint>(y + h),
+                          0, static_cast<GLint>(h), static_cast<GLint>(w), 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        // At most two frames on their way to the page: each holds a GPU-side picture until the page's main thread
+        // shows it, and when that thread falls behind (a saturated CPU) the queue grew without limit and took the
+        // whole machine's memory. The page decrements the counter when it takes a frame (index.html ps2xFrame).
+        static int32_t s_inFlight = 0;
+        const int sent = EM_ASM_INT({
+            var i = $0 >> 2;
+            if (Atomics.load(HEAP32, i) >= 2) return 0;
+            Atomics.add(HEAP32, i, 1);
+            var bmp = GL.currentContext.GLctx.canvas.transferToImageBitmap();
+            postMessage({cmd: "callHandler", handler: "ps2xFrame", args: [bmp, $0]}, [bmp]);
+            return 1;
+        }, &s_inFlight);
+        if (!sent)
+            ++m_framesDropped;
+    }
+    uint64_t m_framesDropped = 0u; // frames not posted because the page had not taken the earlier ones
+#endif
 
     // The shader with a draw's mode fields as constants. One program that branches on uniforms costs
     // several times more per pixel than what any one draw needs.
@@ -3249,6 +3689,7 @@ struct GSGpuBackend::Replayer
     GLuint currentSampler = 0u;
     bool useVariants = true, useHwFilter = true;
     bool boundHd = false; // the draw's texture is a high-resolution glyph (Texture::hd): shaders sample it at SCALE
+    bool boundPalette = false; // the draw's texture holds palette indexes; its palette is on texture unit 2
 
     // Fields of uI that select code (the others are sizes, references and constants).
     static constexpr uint8_t kModeFields[][2] = {{0, 2}, {0, 3}, {1, 0}, {1, 1}, {1, 2}, {1, 3}, {3, 0}, {3, 1}, {3, 2}, {3, 3}, {4, 0},
@@ -3264,7 +3705,7 @@ struct GSGpuBackend::Replayer
         const bool noMask = ui[8][1] == 0;
         const bool fromSurface = ds.uf[2][2] > 0.5f;
         const bool mip = hwFilter && ds.uf[2][3] > 0.5f;
-        key.push_back(static_cast<char>((boundHd ? 64 : 0) | (mip ? 32 : 0) | (fetch ? 1 : 0) | (hwFilter ? 2 : 0) | (noDepth ? 4 : 0) |
+        key.push_back(static_cast<char>((boundPalette ? 128 : 0) | (boundHd ? 64 : 0) | (mip ? 32 : 0) | (fetch ? 1 : 0) | (hwFilter ? 2 : 0) | (noDepth ? 4 : 0) |
                                         (noMask ? 8 : 0) | (fromSurface ? 16 : 0)));
         key.push_back(static_cast<char>(composite)); // 0 draw, 1 compositor, 2.. compositor with depth function n - 2
         key.push_back(static_cast<char>(composite ? ds.colorMask & 15 : 0));
@@ -3300,6 +3741,8 @@ struct GSGpuBackend::Replayer
             head += "#define MIPMAP\n";
         if (boundHd)
             head += "#define HD_TEX\n";
+        if (boundPalette)
+            head += "#define PALETTE\n";
         if (noDepth || composite)
             head += "#define NO_DEPTH\n";
         if (composite)
@@ -3390,6 +3833,8 @@ struct GSGpuBackend::Replayer
             currentProgram = v.program;
             glUniform1i(glGetUniformLocation(v.program, "uTex"), 0);
             glUniform1i(glGetUniformLocation(v.program, "uDst"), 1);
+            if (boundPalette)
+                glUniform1i(glGetUniformLocation(v.program, "uClut"), 2);
             if (composite)
             {
                 v.locComp = glGetUniformLocation(v.program, "uComp");
@@ -3596,6 +4041,10 @@ struct GSGpuBackend::Replayer
         for (auto &[id, t] : textures)
             glDeleteTextures(1, &t.tex);
         textures.clear();
+        for (auto &[key, pool] : texturePool)
+            glDeleteTextures(static_cast<GLsizei>(pool.size()), pool.data());
+        texturePool.clear();
+        texturePoolBytes = 0u;
         for (auto &[key, fbo] : fbos)
             glDeleteFramebuffers(1, &fbo);
         fbos.clear();
@@ -4258,6 +4707,7 @@ void main()
                 tex = surfaces[sid].tex;
         }
         boundHd = false;
+        boundPalette = false;
         if ((ds.texId & kTexFromSurface) == 0u && ds.texId != 0u)
         {
             const auto it = textures.find(ds.texId);
@@ -4266,13 +4716,21 @@ void main()
                 tex = it->second.tex;
                 boundHd = it->second.hd != 0u;
             }
+            if (ds.clutId != 0u)
+            {
+                const auto pal = textures.find(ds.clutId);
+                glActiveTexture(GL_TEXTURE2);
+                glBindTexture(GL_TEXTURE_2D, pal != textures.end() ? pal->second.tex : emptyTex);
+                glActiveTexture(GL_TEXTURE0);
+                boundPalette = true;
+            }
         }
         glBindTexture(GL_TEXTURE_2D, tex);
 
         const bool fetch = ds.accurate && fetchProgram != 0u;
         // GL filtering samples the same four texels where the wrap modes are GL's own; the rounding of the
         // weights differs by at most one level (PS2X_GS_HWFILTER=0: in the shader).
-        const bool hwFilter = useHwFilter && useVariants && ds.ui[0][2] != 0 && ds.ui[1][2] != 0 && ds.ui[1][0] < 2 &&
+        const bool hwFilter = useHwFilter && useVariants && !boundPalette && ds.ui[0][2] != 0 && ds.ui[1][2] != 0 && ds.ui[1][0] < 2 &&
                               ds.ui[1][1] < 2 && ds.uf[2][2] < 0.5f;
         if (ds.accurate && composite(c, hwFilter))
         {
@@ -4501,6 +4959,14 @@ void main()
         glBindVertexArray(vao);
         glBindBuffer(GL_ARRAY_BUFFER, vbo);
         const size_t bytes = verts.size() * sizeof(GpuVertex);
+#if defined(__EMSCRIPTEN__)
+        // WebGL: new storage holding exactly this batch's vertices. Writing part of a big buffer that earlier draws
+        // still read (bufferSubData) makes ANGLE on Direct3D copy or wait for the whole buffer; replacing it is the
+        // cheap streaming path in browsers.
+        vboBase = 0u;
+        if (bytes != 0u)
+            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(bytes), verts.data(), GL_STREAM_DRAW);
+#else
         // One big buffer written front to back; its storage is replaced only when it is full, so an upload
         // neither waits on draws still reading earlier parts nor allocates.
         if (vboUsed + bytes > vboCapacity)
@@ -4523,6 +4989,7 @@ void main()
                 glBufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(vboUsed), static_cast<GLsizeiptr>(bytes), verts.data());
             vboUsed += bytes;
         }
+#endif
         glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 
         for (Command &c : cmds)
@@ -4557,24 +5024,48 @@ void main()
             case Command::Type::UploadTexture:
             {
                 Texture &t = textures[c.id];
+                // High-resolution glyphs need the shader variants (HD_TEX); without them the texture stays as decoded.
+                const uint32_t k = c.hd > 1u && useVariants ? c.hd : 1u;
+                const bool r8 = !c.indexes.empty();
+                if (!t.tex && k == 1u && c.mips.empty())
+                {
+                    const auto pooled = texturePool.find(poolKey(c.fullW, c.fullH, r8));
+                    if (pooled != texturePool.end() && !pooled->second.empty())
+                    {
+                        t.tex = pooled->second.back();
+                        pooled->second.pop_back();
+                        t.w = c.fullW;
+                        t.h = c.fullH;
+                        t.r8 = r8;
+                        texturePoolBytes -= static_cast<uint64_t>(t.w) * t.h * (r8 ? 1u : 4u);
+                    }
+                }
                 if (!t.tex)
                     glGenTextures(1, &t.tex);
                 glBindTexture(GL_TEXTURE_2D, t.tex);
-                // High-resolution glyphs need the shader variants (HD_TEX); without them the texture stays as decoded.
-                const uint32_t k = c.hd > 1u && useVariants ? c.hd : 1u;
-                if (t.w != c.fullW * k || t.h != c.fullH * k)
+                if (t.w != c.fullW * k || t.h != c.fullH * k || t.r8 != r8)
                 {
-                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(c.fullW * k), static_cast<GLsizei>(c.fullH * k), 0,
-                                 GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                    glTexImage2D(GL_TEXTURE_2D, 0, r8 ? GL_R8 : GL_RGBA8, static_cast<GLsizei>(c.fullW * k),
+                                 static_cast<GLsizei>(c.fullH * k), 0, r8 ? GL_RED : GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
                     setNearest();
                     t.w = c.fullW * k;
                     t.h = c.fullH * k;
+                    t.r8 = r8;
                 }
                 t.hd = k > 1u ? k : 0u;
-                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(c.w * k), static_cast<GLsizei>(c.h * k),
-                                GL_RGBA, GL_UNSIGNED_BYTE, k > 1u ? c.hdPixels.data() : c.pixels.data());
+                if (r8)
+                {
+                    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(c.w), static_cast<GLsizei>(c.h), GL_RED,
+                                    GL_UNSIGNED_BYTE, c.indexes.data());
+                    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+                }
+                else
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(c.w * k), static_cast<GLsizei>(c.h * k),
+                                    GL_RGBA, GL_UNSIGNED_BYTE, k > 1u ? c.hdPixels.data() : c.pixels.data());
                 if (!c.mips.empty())
                 {
+                    t.mipped = true;
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(c.mips.size()));
                     for (size_t l = 1; l <= c.mips.size(); ++l)
                     {
@@ -4590,7 +5081,15 @@ void main()
                 const auto it = textures.find(c.id);
                 if (it != textures.end())
                 {
-                    glDeleteTextures(1, &it->second.tex);
+                    Texture &t = it->second;
+                    const uint64_t bytes = static_cast<uint64_t>(t.w) * t.h * (t.r8 ? 1u : 4u);
+                    if (t.tex && !t.mipped && t.hd == 0u && t.w != 0u && texturePoolBytes + bytes <= kTexturePoolMaxBytes)
+                    {
+                        texturePool[poolKey(t.w, t.h, t.r8)].push_back(t.tex);
+                        texturePoolBytes += bytes;
+                    }
+                    else
+                        glDeleteTextures(1, &t.tex);
                     textures.erase(it);
                 }
                 break;
@@ -4706,9 +5205,33 @@ public:
             put(Type::State, &m_state, sizeof(m_state), nullptr, 0u);
         }
         put(Type::Triangles, vertices, count * 3u * static_cast<uint32_t>(sizeof(GSVertex)), nullptr, 0u);
+        // Every 512 triangles: on the web each wake is a futex call, a tenth of the VU1 thread at 128. The thread
+        // sleeps at most 0.5 ms when it is not woken.
         const uint32_t before = m_draws;
         m_draws += count;
-        if ((before >> 7) != (m_draws >> 7))
+        if ((before >> 9) != (m_draws >> 9))
+            wake();
+    }
+    // A PACKED loop of triangles, decoded on the thread (gs_packed.h): the producer copies the packet as it is.
+    void submitPacked(const GSDrawState &state, const GSPackedState &start, const uint8_t *data, const uint8_t *regs,
+                      uint32_t nreg, uint32_t nloop, uint32_t vertices)
+    {
+        std::lock_guard<std::mutex> lock(m_producer);
+        if (!m_haveState || std::memcmp(&m_state, &state, sizeof(m_state)) != 0)
+        {
+            std::memcpy(static_cast<void *>(&m_state), &state, sizeof(m_state));
+            m_haveState = true;
+            put(Type::State, &m_state, sizeof(m_state), nullptr, 0u);
+        }
+        PackedHeader ph;
+        std::memcpy(static_cast<void *>(&ph.start), &start, sizeof(start));
+        std::memcpy(ph.regs, regs, nreg);
+        ph.nreg = nreg;
+        ph.nloop = nloop;
+        put(Type::Packed, &ph, sizeof(ph), data, nloop * nreg * 16u);
+        const uint32_t before = m_draws;
+        m_draws += vertices;
+        if ((before >> 9) != (m_draws >> 9))
             wake();
     }
     void loadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) { post(Type::LoadClut, &tex0, sizeof(tex0), &texclut, sizeof(texclut)); }
@@ -4757,7 +5280,8 @@ public:
     }
 
 private:
-    enum class Type : uint32_t { Skip, State, Draw, Triangles, LoadClut, BeginTransfer, Upload, TextureFlush, Finish, Latch, Call };
+    struct PackedHeader { GSPackedState start; uint8_t regs[16]; uint32_t nreg; uint32_t nloop; };
+    enum class Type : uint32_t { Skip, State, Draw, Triangles, Packed, LoadClut, BeginTransfer, Upload, TextureFlush, Finish, Latch, Call };
     struct Header { uint32_t bytes; Type type; uint32_t payload; uint32_t pad; };
     static constexpr uint64_t kRing = 8u << 20u;
 
@@ -4774,10 +5298,22 @@ private:
         uint64_t w = m_written.load(std::memory_order_relaxed);
         const uint64_t tail = kRing - w % kRing;
         const uint64_t need = bytes <= tail ? bytes : tail + bytes;
-        while (w + need - m_consumed.load(std::memory_order_acquire) > kRing)
+        if (w + need - m_consumed.load(std::memory_order_acquire) > kRing)
         {
-            wake();
-            std::this_thread::sleep_for(std::chrono::microseconds(50));
+            const auto t0 = std::chrono::steady_clock::now();
+            // Blocks until the thread has consumed another 1 MB (it notifies m_doneCv then): a sleep loop is a busy
+            // loop on the web (Emscripten's nanosleep spins on the clock) and took a core from the browser's GPU process.
+            while (w + need - m_consumed.load(std::memory_order_acquire) > kRing)
+            {
+                wake();
+                std::unique_lock<std::mutex> lock(m_doneMutex);
+                m_waiters.fetch_add(1);
+                if (w + need - m_consumed.load() > kRing && !m_quit.load())
+                    m_doneCv.wait_for(lock, std::chrono::milliseconds(1));
+                m_waiters.fetch_sub(1);
+            }
+            ps2x::perf::ringFullNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
+                                             std::memory_order_relaxed);
         }
         if (bytes > tail)
         {
@@ -4831,7 +5367,12 @@ private:
                 std::unique_lock<std::mutex> lock(m_sleepMutex);
                 m_sleeping.store(true);
                 if (r == m_written.load() && !m_quit.load())
+                {
+                    const auto t0 = std::chrono::steady_clock::now();
                     m_sleepCv.wait_for(lock, std::chrono::microseconds(500));
+                    ps2x::perf::gsIdleNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
+                                                   std::memory_order_relaxed);
+                }
                 m_sleeping.store(false);
                 continue;
             }
@@ -4854,6 +5395,27 @@ private:
             case Type::Triangles:
                 m_backend.SubmitRun(batch, d, static_cast<uint32_t>(h.payload / (3u * sizeof(GSVertex))));
                 break;
+            case Type::Packed:
+            {
+                PackedHeader ph;
+                std::memcpy(static_cast<void *>(&ph), d, sizeof(ph));
+                if (!m_packedRun)
+                    m_packedRun.reset(new GSVertex[kPackedRun * 3u]);
+                GSVertex *run = m_packedRun.get();
+                uint32_t n = 0u;
+                gsDecodePacked(ph.start, d + sizeof(ph), ph.regs, ph.nreg, ph.nloop, [&](const GSVertex *tri)
+                {
+                    std::memcpy(static_cast<void *>(run + n * 3u), tri, 3u * sizeof(GSVertex));
+                    if (++n == kPackedRun)
+                    {
+                        m_backend.SubmitRun(batch, reinterpret_cast<const uint8_t *>(run), n);
+                        n = 0u;
+                    }
+                });
+                if (n != 0u)
+                    m_backend.SubmitRun(batch, reinterpret_cast<const uint8_t *>(run), n);
+                break;
+            }
             case Type::LoadClut:
             {
                 GSTex0Reg tex0;
@@ -4895,8 +5457,9 @@ private:
             }
             }
             m_consumed.store(r + h.bytes);
-            if ((h.type == Type::Call || h.type == Type::Latch) && m_waiters.load() != 0)
-                notifyDone();
+            if (m_waiters.load() != 0 &&
+                (h.type == Type::Call || h.type == Type::Latch || ((r ^ (r + h.bytes)) >> 20u) != 0u))
+                notifyDone(); // a call or latch done, or another 1 MB free for a producer waiting on a full ring
         }
     }
     void notifyDone()
@@ -4918,6 +5481,8 @@ private:
     std::mutex m_sleepMutex, m_doneMutex;
     std::condition_variable m_sleepCv, m_doneCv;
     std::thread m_thread;
+    static constexpr uint32_t kPackedRun = 512u; // triangles per SubmitRun, as the front end's runs
+    std::unique_ptr<GSVertex[]> m_packedRun;     // thread only
     std::atomic<std::thread::id> m_id{};
 };
 
@@ -5021,7 +5586,12 @@ GSGpuBackend::GSGpuBackend()
         g_accurateBlend = std::strcmp(v, "0") != 0;
     m_rec->syncHook = [this](const PageSet &pages) { syncPagesToVram(pages); };
     const char *dump = std::getenv("PS2X_FRAME_DUMP_DIR");
+#if defined(__EMSCRIPTEN__)
+    (void)dump; // web: the host's context cannot read the GS thread's textures
+    m_host->readbackFrames = false;
+#else
     m_host->readbackFrames = (dump && *dump) || envFlag("PS2X_GS_READBACK");
+#endif
     if (const char *v = std::getenv("PS2X_GS_THREAD"); !(v && std::strcmp(v, "0") == 0))
         m_host->thread = std::make_unique<GsCommandThread>(*this);
     g_active.store(this);
@@ -5136,8 +5706,12 @@ void GSGpuBackend::serviceProducer()
         m_rec->syncCause.clear();
     }
     const bool requested = h.presentRequested.exchange(false, std::memory_order_relaxed);
+    // The 4 ms flush timer reads the clock on every 8th call only: this runs for every transfer, upload and CLUT load
+    // (thousands a second), and a clock read is a call into JavaScript on the web.
+    static thread_local uint32_t s_timerCalls = 0u;
     if (!m_rec->cmds.empty() &&
-        (requested || m_rec->cmds.size() > 8192u || (!m_exactPresents && nowNs() - h.lastFlushNs > 4000000ull)))
+        (requested || m_rec->cmds.size() > 8192u ||
+         (!m_exactPresents && (++s_timerCalls & 7u) == 0u && nowNs() - h.lastFlushNs > 4000000ull)))
         flushGpu();
 }
 
@@ -5367,13 +5941,24 @@ void GSGpuBackend::latchPoint(const GSPresentationRequest &request)
 }
 
 // Per-primitive timing: only worth two clock reads when someone is looking at the numbers.
-static uint64_t statNs() { return g_options_stats ? nowNs() : 0u; }
 
 void GSGpuBackend::SubmitTriangles(const GSDrawState &state, const GSVertex *vertices, uint32_t count)
 {
     if (GsCommandThread *q = queue())
         return q->submitTriangles(state, vertices, count);
     GSRasterBackend::SubmitTriangles(state, vertices, count);
+}
+
+bool GSGpuBackend::SubmitPacked(const GSDrawState &state, const GSPackedState &start, const uint8_t *data,
+                                const uint8_t *regs, uint32_t nreg, uint32_t nloop)
+{
+    // PS2X_GS_PACKED=0 decodes on the VU1 thread instead (A/B on the web: same fps, slightly fewer speed dips on).
+    static const bool enabled = [] { const char *e = std::getenv("PS2X_GS_PACKED"); return !(e && *e == '0'); }();
+    GsCommandThread *q = queue();
+    if (!enabled || !q || nreg > 16u)
+        return false;
+    q->submitPacked(state, start, data, regs, nreg, nloop, nloop * gsPackedVertexRegs(regs, nreg));
+    return true;
 }
 
 void GSGpuBackend::SubmitRun(GSPrimitiveBatch &batch, const uint8_t *vertices, uint32_t count)
@@ -5406,6 +5991,8 @@ void GSGpuBackend::SubmitRun(GSPrimitiveBatch &batch, const uint8_t *vertices, u
     {
         std::memcpy(static_cast<void *>(batch.vertices.data()), vertices + i * 3u * sizeof(GSVertex), 3u * sizeof(GSVertex));
         m_rec->record(m_mem, batch, i != 0u); // one state for the whole run
+        if (i == 0u && count > 1u && m_rec->recordRun(m_mem, batch, vertices + 3u * sizeof(GSVertex), count - 1u))
+            break;
     }
     m_rec->stats.nsRecord += statNs() - t0;
 }
@@ -5496,9 +6083,9 @@ void GSGpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
         }
         if (load)
         {
-            const uint64_t t0 = nowNs();
+            const uint64_t t0 = statNs();
             m_rec->loadClut(m_mem, tex0, texclut);
-            m_rec->stats.nsClut += nowNs() - t0;
+            m_rec->stats.nsClut += statNs() - t0;
         }
     }
     m_mem.LoadClut(tex0, texclut);
@@ -5509,11 +6096,11 @@ void GSGpuBackend::BeginTransfer(const GSTransferCommand &command)
     if (GsCommandThread *q = queue())
         return q->beginTransfer(command);
     yieldToHost();
-    const uint64_t tLockWait = nowNs();
+    const uint64_t tLockWait = statNs();
     std::lock_guard<std::mutex> lock(m_mutex);
-    m_rec->stats.nsLockWait += nowNs() - tLockWait;
+    m_rec->stats.nsLockWait += statNs() - tLockWait;
     serviceProducer();
-    const uint64_t t0 = nowNs();
+    const uint64_t t0 = statNs();
     const GSBitBltBuf &b = command.bitbltbuf;
     if (onWorker())
     {
@@ -5575,7 +6162,7 @@ void GSGpuBackend::BeginTransfer(const GSTransferCommand &command)
         m_rec->transfer = command;
         m_rec->hostTransferActive = command.direction == 0u;
     }
-    m_rec->stats.nsTransfer += nowNs() - t0;
+    m_rec->stats.nsTransfer += statNs() - t0;
 }
 
 void GSGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
@@ -5583,12 +6170,12 @@ void GSGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
     if (GsCommandThread *q = queue())
         return q->upload(data, sizeBytes);
     yieldToHost();
-    const uint64_t tLockWait = nowNs();
+    const uint64_t tLockWait = statNs();
     std::lock_guard<std::mutex> lock(m_mutex);
-    m_rec->stats.nsLockWait += nowNs() - tLockWait;
-    const uint64_t t0 = nowNs();
+    m_rec->stats.nsLockWait += statNs() - tLockWait;
+    const uint64_t t0 = statNs();
     m_mem.UploadImage(data, sizeBytes);
-    m_rec->stats.nsUpload += nowNs() - t0;
+    m_rec->stats.nsUpload += statNs() - t0;
     ++m_rec->stats.uploads;
     // Data that lands after the destination was last marked is picked up by
     // flushTransfers(), which re-marks an open host->local transfer.
@@ -5810,11 +6397,15 @@ namespace
                      ms(stats.nsDecode), ms(stats.nsRefresh), ms(stats.nsClut));
         if (stats.hdGlyphs != 0u)
             std::fprintf(stderr, "[gs:gpu] high-resolution glyph textures: %llu\n", (unsigned long long)stats.hdGlyphs);
+        if (stats.indexTextures + stats.paletteUploads != 0u)
+            std::fprintf(stderr, "[gs:gpu:palette] indexDecodes=%llu paletteUploads=%llu palettes=%zu\n",
+                         (unsigned long long)stats.indexTextures, (unsigned long long)stats.paletteUploads, (size_t)stats.palettesCached);
         if (stats.flushes != 0u)
             std::fprintf(stderr,
-                         "[gs:gpu:auth] lockWait=%.0fms texHashHits=%llu rtTextures=%llu discardedTiles=%llu skippedRefreshTiles=%llu deferredResolved=%llu flushes=%llu flush=%.0fms writebacks=%llu px=%llu writeback=%.0fms staleDirty=%llu "
+                         "[gs:gpu:auth] lockWait=%.0fms texHashHits=%llu variantHits=%llu rtTextures=%llu discardedTiles=%llu skippedRefreshTiles=%llu deferredResolved=%llu flushes=%llu flush=%.0fms writebacks=%llu px=%llu writeback=%.0fms staleDirty=%llu "
                          "presents stale=%llu waits=%llu timeouts=%llu hostSync=%llu hostReadback=%.0fms\n",
-                         ms(stats.nsLockWait), (unsigned long long)stats.texHashHits, (unsigned long long)stats.rtTextures,
+                         ms(stats.nsLockWait), (unsigned long long)stats.texHashHits, (unsigned long long)stats.texVariantHits,
+                         (unsigned long long)stats.rtTextures,
                          (unsigned long long)stats.discardedTiles,
                          (unsigned long long)stats.skippedRefreshTiles, (unsigned long long)stats.deferredResolved,
                          (unsigned long long)stats.flushes, ms(stats.nsFlush), (unsigned long long)stats.writebacks,
@@ -5981,8 +6572,10 @@ PresentationFrame GSGpuBackend::presentAuthoritative(const GSPresentationRequest
         if (snapSlot >= 0)
         {
             const Replayer::PresentSlot &ps = m_gl->presentSlots[static_cast<size_t>(snapSlot)];
+#if !defined(__EMSCRIPTEN__) // web: one GS context, frames reach the host as bitmaps (postFrameToPage)
             if (h.fence)
                 glWaitSync(h.fence, 0, GL_TIMEOUT_IGNORED); // host context: sample after the copy
+#endif
             m_gl->presentation = {ps.tex, ps.w, ps.h, 0u, 0u, ps.w, ps.h};
             m_gl->hasPresentation = true;
         }
@@ -6064,6 +6657,27 @@ PresentationFrame GSGpuBackend::presentAuthoritative(const GSPresentationRequest
         std::fprintf(stderr, "[gs:gpu:present] target=%d gl=%d %s\n", haveTarget ? surface : -1, useGl ? 1 : 0, r.lastPresent);
         const Stats stats = r.stats;
         printStats(stats);
+        uint64_t dropped = 0u;
+#if defined(__EMSCRIPTEN__)
+        dropped = m_gl->m_framesDropped;
+#endif
+        std::fprintf(stderr, "[gs:gpu:tex] cached=%zu (%.0f MB of %.0f MB) framesNotPosted=%llu\n", r.textures.size(),
+                     static_cast<double>(r.textureBytes) / 1048576.0, static_cast<double>(kTextureBudgetBytes) / 1048576.0,
+                     static_cast<unsigned long long>(dropped));
+        {
+            uint64_t idxN = 0u, idxMB = 0u, rgbaN = 0u, rgbaMB = 0u, varN = 0u, varMB = 0u;
+            for (const auto &[k, e] : r.textures)
+            {
+                (e.indexes ? idxN : rgbaN) += 1u;
+                (e.indexes ? idxMB : rgbaMB) += e.glBytes;
+                varN += e.variants.size();
+                for (const auto &v : e.variants)
+                    varMB += v.glBytes;
+            }
+            std::fprintf(stderr, "[gs:gpu:tex] index entries=%llu (%.0f MB) colour entries=%llu (%.0f MB) variants=%llu (%.0f MB)\n",
+                         (unsigned long long)idxN, idxMB / 1048576.0, (unsigned long long)rgbaN, rgbaMB / 1048576.0,
+                         (unsigned long long)varN, varMB / 1048576.0);
+        }
         for (size_t i = 0; i < r.surfaces.size(); ++i)
         {
             const SurfaceInfo &si = r.surfaces[i];

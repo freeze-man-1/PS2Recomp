@@ -28,6 +28,12 @@ namespace ps2x::host::sdl3
         } kind = Kind::None;
         int code = -1; // SDL_Scancode, or a pad slot code
     };
+#if defined(__EMSCRIPTEN__)
+    // Web build with the GPU renderer: the page shows the game picture on its own canvas under this window's, and this
+    // context draws only the debug UI. debugUiEnd() calls this before drawing: it clears the window to transparent
+    // and notes that the overlay drew this frame.
+    void prepareOverlayOnlyTarget();
+#endif
     void armCapture();
     void cancelCapture();
     bool takeCapture(Capture &out);

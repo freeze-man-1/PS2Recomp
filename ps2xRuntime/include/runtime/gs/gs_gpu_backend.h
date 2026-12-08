@@ -58,6 +58,8 @@ public:
 
     void Submit(const GSPrimitiveBatch &batch) override;
     void SubmitTriangles(const GSDrawState &state, const GSVertex *vertices, uint32_t count) override;
+    bool SubmitPacked(const GSDrawState &state, const GSPackedState &start, const uint8_t *data, const uint8_t *regs,
+                      uint32_t nreg, uint32_t nloop) override;
     // GPU thread: a run of `count` triangles (3 GSVertex each) under batch.state, recorded under one lock.
     void SubmitRun(GSPrimitiveBatch &batch, const uint8_t *vertices, uint32_t count);
     void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override;

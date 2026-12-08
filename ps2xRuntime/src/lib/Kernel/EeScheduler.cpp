@@ -6,6 +6,21 @@
 #include <iostream>
 #include "runtime/ee_scheduler.h"
 
+namespace ps2x::perf
+{
+    // Time the game thread spent waiting for its next event (vertical blank, timer, alarm): idle, not busy.
+    std::atomic<uint64_t> eeIdleNs{0u};
+    struct IdleTimer
+    {
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ~IdleTimer()
+        {
+            eeIdleNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
+                               std::memory_order_relaxed);
+        }
+    };
+}
+
 namespace ps2x::pacing
 {
     void noteVBlank(); // ps2_runtime.cpp: lets the window present the new picture
@@ -1840,7 +1855,6 @@ void EeScheduler::processDueDeadlines()
         std::chrono::steady_clock::time_point pacingDeadline{};
         {
             std::unique_lock lock(m_eventMutex);
-            const auto now = std::chrono::steady_clock::now();
             for (const ScheduledEvent &item : m_deadlines)
             {
                 if (item.deadlineCycle <= m_eeCycle &&
@@ -1856,6 +1870,9 @@ void EeScheduler::processDueDeadlines()
                 updateNextDeadline();
                 return;
             }
+            // The clock only after a deadline is due by cycle count: this runs after almost every guest call, and a
+            // clock read is a call into JavaScript on the web (there it was a third of the game thread's busy time).
+            const auto now = std::chrono::steady_clock::now();
 
             // Deterministic runs: the host clock only paces. Everything due by cycle count fires now, in cycle order,
             // however late the host is, so the guest sees the same event order on every run.
@@ -1865,6 +1882,7 @@ void EeScheduler::processDueDeadlines()
             }
             else if (now < pacingDeadline)
             {
+                ps2x::perf::IdleTimer idle;
                 m_eventCv.wait_until(lock, pacingDeadline, [this]()
                                      { return !m_events.empty() ||
                                               m_stopRequested.load(std::memory_order_acquire); });
@@ -2084,6 +2102,7 @@ void EeScheduler::waitForEvent()
     const bool hasTimerDeadline = timerCycles != std::numeric_limits<uint64_t>::max();
     if (m_deadlines.empty() && !hasTimerDeadline)
     {
+        ps2x::perf::IdleTimer idle;
         m_eventCv.wait(lock, [this]()
                        { return !m_events.empty() || m_stopRequested.load(std::memory_order_acquire); });
         return;
@@ -2123,9 +2142,13 @@ void EeScheduler::waitForEvent()
 
     if (ps2x::movie::deterministic() && !ps2x::movie::paced())
         hostDeadline = std::chrono::steady_clock::now(); // unpaced: jump straight to the next event
-    const bool signaled = m_eventCv.wait_until(lock, hostDeadline, [this]()
-                                               { return !m_events.empty() ||
-                                                        m_stopRequested.load(std::memory_order_acquire); });
+    bool signaled = false;
+    {
+        ps2x::perf::IdleTimer idle;
+        signaled = m_eventCv.wait_until(lock, hostDeadline, [this]()
+                                        { return !m_events.empty() ||
+                                                 m_stopRequested.load(std::memory_order_acquire); });
+    }
     if (!signaled)
     {
         const uint64_t elapsed = deadlineCycle > m_eeCycle ? deadlineCycle - m_eeCycle : 0u;

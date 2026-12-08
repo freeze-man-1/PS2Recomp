@@ -5,6 +5,7 @@
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
 #include "ps2_debug_panel.h"
 #include "runtime/ps2_options_ui.h"
+#include "runtime/ee_scheduler.h"
 #endif
 
 #ifdef _DEBUG

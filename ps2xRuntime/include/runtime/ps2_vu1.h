@@ -238,6 +238,9 @@ private:
     GS *m_activeGs = nullptr;
     PS2Memory *m_activeMemory = nullptr;
     bool m_stopRequested = false;
+    // The pipelines and ready tables (~5 KB) are only touched by the interpreter loop; lifted programs leave them
+    // as they are, so resetScheduler() clears them only after the interpreter ran.
+    bool m_schedulerDirty = true;
     bool m_pendingHaltD = false;
     bool m_pendingHaltT = false;
 
@@ -278,6 +281,7 @@ private:
     void startXgkick(uint32_t qwordAddress);
 
     void resetScheduler();
+    void clearPipelines();
     void commitReadyPipelines();
     void advanceOneCycle();
     void advanceTo(uint64_t targetCycle);

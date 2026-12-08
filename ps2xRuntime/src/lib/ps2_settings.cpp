@@ -1,5 +1,9 @@
 #include "runtime/ps2_settings.h"
 
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+#endif
+
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
@@ -318,6 +322,15 @@ namespace ps2x::settings
         if (g_launchArgs.empty())
             return;
         saveGlobal();
+#if defined(__EMSCRIPTEN__)
+        // No exec in a browser: the page reloads and starts the game again (tools/web/index.html reads the flag).
+        std::fprintf(stderr, "[options] restarting: reloading the page\n");
+        MAIN_THREAD_EM_ASM({
+            try { sessionStorage.setItem("ps2x-autostart", "1"); } catch (e) {}
+            location.reload();
+        });
+        return;
+#endif
         for (const std::string &name : g_setFromFile)
         {
 #if defined(_WIN32)

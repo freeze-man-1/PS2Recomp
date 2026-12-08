@@ -510,6 +510,7 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_movie.cpp
     src/lib/ps2_guest_memory.cpp
     src/lib/ps2_vif1_interpreter.cpp
+    src/lib/ps2_vu1_thread.cpp
     src/lib/vu/ps2_vu1_core.cpp
     src/lib/vu/ps2_vu1_upper.cpp
     src/lib/vu/ps2_vu1_lower.cpp
@@ -815,3 +816,27 @@ endif()
 install(DIRECTORY include/
     DESTINATION include
 )
+
+# Web build (Emscripten). Experimental: see the game project's tools/web/build_web.sh and docs/web.md.
+# PS2X_WEB_MAIN: a source with its own main() that prepares the browser side (file systems) and then calls
+# ps2x_web_real_main, which is src/main.cpp's main() renamed. PS2X_WEB_LINK_FLAGS: the emcc link settings.
+if(EMSCRIPTEN)
+    set(PS2X_WEB_MAIN "" CACHE FILEPATH "Web entry point wrapping main() (calls ps2x_web_real_main)")
+    set(PS2X_WEB_LINK_FLAGS "" CACHE STRING "Extra emcc link flags for ps2EntryRunner")
+    set_target_properties(ps2EntryRunner PROPERTIES SUFFIX ".js")
+    if(PS2X_WEB_MAIN)
+        target_sources(ps2EntryRunner PRIVATE "${PS2X_WEB_MAIN}")
+        set_source_files_properties("${PS2X_WEB_MAIN}" PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE SKIP_PRECOMPILE_HEADERS TRUE)
+        set_source_files_properties(src/main.cpp PROPERTIES COMPILE_DEFINITIONS "main=ps2x_web_real_main"
+            SKIP_UNITY_BUILD_INCLUSION TRUE)
+    endif()
+    # clang's wasm backend needs ~25 min for the unity batch holding sfc_register.cpp (alone: 3 s).
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/sfc_register.cpp")
+        set_source_files_properties(src/runner/sfc_register.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE)
+    endif()
+    separate_arguments(PS2X_WEB_LINK_LIST UNIX_COMMAND "${PS2X_WEB_LINK_FLAGS}")
+    target_link_options(ps2EntryRunner PRIVATE ${PS2X_WEB_LINK_LIST})
+    # An empty list: no canvas moves to the main() pthread, so #canvas stays on the page for the proxied GL context.
+    # (Here rather than in PS2X_WEB_LINK_FLAGS: separate_arguments would drop the quotes.)
+    target_link_options(ps2EntryRunner PRIVATE "-sOFFSCREENCANVASES_TO_PTHREAD=\"\"")
+endif()

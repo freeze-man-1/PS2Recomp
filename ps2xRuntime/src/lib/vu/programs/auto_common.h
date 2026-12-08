@@ -10,6 +10,9 @@
 #include <cstring>
 #include <immintrin.h>
 #include <limits>
+#if defined(__EMSCRIPTEN__)
+#include <wasm_simd128.h>
+#endif
 
 // The VU multiplies and adds in two steps: never fuse them.
 #pragma GCC optimize("fp-contract=off")
@@ -47,7 +50,16 @@ namespace ps2x::vu1
         inline __m128 N(__m128 x)
         {
             const __m128i i = _mm_min_epi32(_mm_castps_si128(x), _mm_set1_epi32(0x7F7FFFFF));
+#if defined(__EMSCRIPTEN__)
+            // WebAssembly has no DAZ: denormal operands (small integers the VU keeps in float registers, such as
+            // bone indices in w) would reach the multiplier as denormals, and each such SIMD op costs the x86 CPU a
+            // microcode assist of ~100+ cycles. Flush them to signed zero here, as DAZ does natively.
+            const __m128i c = _mm_min_epu32(i, _mm_set1_epi32(int(0xFF7FFFFFu)));
+            const __m128i den = _mm_cmpeq_epi32(_mm_and_si128(c, _mm_set1_epi32(0x7F800000)), _mm_setzero_si128());
+            return _mm_castsi128_ps(_mm_andnot_si128(_mm_and_si128(den, _mm_set1_epi32(0x7FFFFFFF)), c));
+#else
             return _mm_castsi128_ps(_mm_min_epu32(i, _mm_set1_epi32(int(0xFF7FFFFFu))));
+#endif
         }
         // For results that forward an operand: denormals become signed zero.
         inline __m128 Z(__m128 x)
@@ -91,9 +103,16 @@ namespace ps2x::vu1
         }
         inline __m128 ftoi(__m128 x)
         {
+#if defined(__EMSCRIPTEN__)
+            // Emscripten's _mm_cvttps_epi32 is a scalar loop over lrint(). The wasm saturating truncation gives the
+            // same values here (>= 2^31: 0x7FFFFFFF, below -2^31: 0x80000000) except NaN (0), which becomes 0x80000000.
+            const v128_t r = wasm_i32x4_trunc_sat_f32x4((v128_t)x);
+            return (__m128)wasm_v128_bitselect(wasm_i32x4_splat(int32_t(0x80000000u)), r, wasm_f32x4_ne((v128_t)x, (v128_t)x));
+#else
             // cvttps gives 0x80000000 out of range; positive values saturate to 0x7FFFFFFF.
             const __m128i i = _mm_cvttps_epi32(x);
             return _mm_castsi128_ps(_mm_xor_si128(i, _mm_castps_si128(_mm_cmpge_ps(x, _mm_set1_ps(2147483648.0f)))));
+#endif
         }
         inline float vuClampResult(float x) { return F(std::bit_cast<uint32_t>(x)); }
         inline float vuDiv(float num, float den)

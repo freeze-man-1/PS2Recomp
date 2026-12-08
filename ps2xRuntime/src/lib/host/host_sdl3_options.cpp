@@ -12,6 +12,9 @@
 #include "imgui.h"
 
 #include <SDL3/SDL.h>
+#if defined(__EMSCRIPTEN__)
+#include <emscripten/emscripten.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -40,6 +43,8 @@
 namespace ps2x::perf
 {
     extern std::atomic<uint64_t> latchWaitNs, latchWaitMaxNs, presentWaitNs, hostLockWaitMaxNs, hostLockHoldMaxNs; // gs_gpu_backend.cpp
+    extern std::atomic<uint64_t> ringFullNs, gsIdleNs; // gs_gpu_backend.cpp
+    extern std::atomic<uint64_t> eeIdleNs;             // EeScheduler.cpp
     extern std::atomic<uint64_t> loopWaitMaxNs, loopBeginMaxNs, loopReadMaxNs, loopPresentMaxNs; // ps2_runtime.cpp
 }
 
@@ -328,12 +333,20 @@ namespace ps2x::options
                 ImGui::SetTooltip("Top left: pictures the game draws per second, and its speed (100%% = full speed)");
 
             ImGui::SeparatorText("Rendering (applies after a restart)");
+#if defined(__EMSCRIPTEN__)
+            // The web page picks the renderer (?gs=cpu for the CPU one), not this setting.
+            const char *gsEnv = std::getenv("PS2X_GS");
+            int renderer = gsEnv && std::strcmp(gsEnv, "cpu") == 0 ? 1 : 0;
+            ImGui::TextDisabled(renderer == 0 ? "Renderer: GPU (WebGL 2); add ?gs=cpu to the page address for the CPU one"
+                                              : "Renderer: CPU (?gs=cpu in the page address)");
+#else
             int renderer = indexOf(kRendererIds, s.get("display.renderer", "gpu"), 0);
             if (combo("Renderer", renderer, kRendererLabels, 2))
             {
                 s.set("display.renderer", kRendererIds[renderer]);
                 g_dirty = true;
             }
+#endif
             int scale = std::clamp(s.getInt("display.render_scale", 1), 1, 4);
             if (renderer == 0 && ImGui::SliderInt("Internal resolution", &scale, 1, 4, "%dx native"))
             {
@@ -661,7 +674,7 @@ namespace ps2x::options
             ImGui::TextDisabled("Speeds up the game's clock: movement, battles, text and music cues alike.");
         }
 
-        void drawFrameRate()
+        [[maybe_unused]] void drawFrameRate()
         {
             const ImGuiViewport *vp = ImGui::GetMainViewport();
             const float scale = std::clamp(vp->Size.y / 720.0f, 1.0f, 3.0f);
@@ -807,12 +820,14 @@ namespace ps2x::options
             if (now - p.lastNs < 1'000'000'000ull)
                 return;
             const double seconds = static_cast<double>(now - p.lastNs) / 1.0e9;
-            char head[400];
-            std::snprintf(head, sizeof(head), "[perf] t=%.1f fps=%.1f speed=%.0f%% shown=%.1f gap=%.1fms missed=%llu gsWait=%.0fms(max %.1f) snapWait=%.0fms loopMax(wait/begin/read/present)=%.1f/%.1f/%.1f/%.1fms lockMax(wait/hold)=%.1f/%.1fms",
+            char head[480];
+            std::snprintf(head, sizeof(head), "[perf] t=%.1f fps=%.1f speed=%.0f%% shown=%.1f gap=%.1fms missed=%llu gsWait=%.0fms(max %.1f) gsFull=%.0fms gsIdle=%.0f%% eeIdle=%.0f%% snapWait=%.0fms loopMax(wait/begin/read/present)=%.1f/%.1f/%.1f/%.1fms lockMax(wait/hold)=%.1f/%.1fms",
                           static_cast<double>(now - p.startNs) / 1.0e9, p.flips / seconds,
                           (vsyncTick - p.lastVsync) / seconds / 59.94 * 100.0, p.presents / seconds, p.maxGapNs / 1.0e6,
                           static_cast<unsigned long long>(p.lateVsyncs), ps2x::perf::latchWaitNs.exchange(0u) / 1.0e6,
-                          ps2x::perf::latchWaitMaxNs.exchange(0u) / 1.0e6, ps2x::perf::presentWaitNs.exchange(0u) / 1.0e6,
+                          ps2x::perf::latchWaitMaxNs.exchange(0u) / 1.0e6, ps2x::perf::ringFullNs.exchange(0u) / 1.0e6,
+                          ps2x::perf::gsIdleNs.exchange(0u) / 1.0e7 / seconds, ps2x::perf::eeIdleNs.exchange(0u) / 1.0e7 / seconds,
+                          ps2x::perf::presentWaitNs.exchange(0u) / 1.0e6,
                           ps2x::perf::loopWaitMaxNs.exchange(0u) / 1.0e6, ps2x::perf::loopBeginMaxNs.exchange(0u) / 1.0e6,
                           ps2x::perf::loopReadMaxNs.exchange(0u) / 1.0e6, ps2x::perf::loopPresentMaxNs.exchange(0u) / 1.0e6,
                           ps2x::perf::hostLockWaitMaxNs.exchange(0u) / 1.0e6, ps2x::perf::hostLockHoldMaxNs.exchange(0u) / 1.0e6);
@@ -903,13 +918,41 @@ namespace ps2x::options
         }
         syncVisibility();
         updateFastForward();
+#if defined(__EMSCRIPTEN__)
+        // Web: the frame rate is page text (index.html, #fps). Drawing it with ImGui costs about twenty synchronous
+        // GL calls to the browser's main thread every frame (the backend saves and restores GL state), which delayed
+        // the game's pictures there.
+        {
+            static int s_posted = -1; // -1 nothing yet, 0 hidden, else the rate's serial
+            static int s_serial = 0;
+            static float s_fps = -1.0f, s_speed = -1.0f;
+            const bool show = showFps();
+            if (show && g_rate.valid && (g_rate.fps != s_fps || g_rate.speed != s_speed))
+            {
+                s_fps = g_rate.fps;
+                s_speed = g_rate.speed;
+                ++s_serial;
+            }
+            const int want = show ? std::max(s_serial, 1) : 0;
+            if (want != s_posted)
+            {
+                s_posted = want;
+                MAIN_THREAD_ASYNC_EM_ASM({ if (Module.ps2xFps) Module.ps2xFps($0, $1, $2); }, show ? 1 : 0,
+                                         g_rate.valid ? g_rate.fps : -1.0f, g_rate.speed);
+            }
+        }
+        return g_visible || g_fastForwardActive;
+#else
         return g_visible || showFps() || g_fastForwardActive;
+#endif
     }
 
     void draw()
     {
+#if !defined(__EMSCRIPTEN__)
         if (showFps())
             drawFrameRate();
+#endif
         if (g_fastForwardActive)
             drawFastForward();
         if (!g_visible)

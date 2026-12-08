@@ -362,6 +362,34 @@ void GSLocalMemory::DecodeTextureRgba(const GSDrawState &state, uint32_t width, 
             out[static_cast<size_t>(y) * width + x] = TexelUnlocked(state, x & maskW, y & maskH);
 }
 
+void GSLocalMemory::DecodeTextureIndices(const GSDrawState &state, uint32_t width, uint32_t height, std::vector<uint8_t> &out)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    out.resize(static_cast<size_t>(width) * height);
+    if (!m_vram)
+    {
+        std::fill(out.begin(), out.end(), uint8_t{0});
+        return;
+    }
+    const GSTex0Reg &tex = state.context.tex0;
+    std::vector<uint32_t> row(width);
+    uint8_t *dst = out.data();
+    for (uint32_t y = 0; y < height; ++y, dst += width)
+    {
+        GSMem::ReadTextureRow(m_texturePageCache, m_vram, tex.psm, tex.tbp0, tex.tbw, 0u, y, width, row.data());
+        for (uint32_t x = 0; x < width; ++x)
+            dst[x] = static_cast<uint8_t>(row[x]);
+    }
+}
+
+void GSLocalMemory::BuildPalette(const GSDrawState &state, uint32_t out[256])
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const GSTex0Reg &tex = state.context.tex0;
+    for (uint32_t i = 0; i < 256u; ++i)
+        out[i] = LookupCLUT(state, static_cast<uint8_t>(i), tex.cpsm, tex.csm, tex.csa, tex.psm);
+}
+
 uint32_t GSLocalMemory::TexelUnlocked(const GSDrawState &state, uint32_t x, uint32_t y)
 {
     const GSTex0Reg &tex = state.context.tex0;

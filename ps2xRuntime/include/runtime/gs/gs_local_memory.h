@@ -46,6 +46,11 @@ public:
     // The TEX0 texture of `state` over [0,width) x [0,height), RGBA8 per texel, point sampled as the GS samples
     // in-range texel coordinates (CLUT, TEXA, swizzle); coordinates past the texture size repeat.
     void DecodeTextureRgba(const GSDrawState &state, uint32_t width, uint32_t height, std::vector<uint32_t> &out);
+    // An indexed (T8, T4, T8H, T4HL, T4HH) TEX0 texture over [0,width) x [0,height) as raw palette indexes, one byte
+    // per texel, row-major; width and height within the texture size.
+    void DecodeTextureIndices(const GSDrawState &state, uint32_t width, uint32_t height, std::vector<uint8_t> &out);
+    // The colours of indexes 0..255 of an indexed TEX0 texture (CLUT and TEXA applied, RGBA8); a 4-bit texture uses 0..15.
+    void BuildPalette(const GSDrawState &state, uint32_t out[256]);
     // Writes raw values (row-major) into a rect, as WriteVram() would.
     void WriteRectRaw(uint32_t psm, uint32_t basePtr, uint32_t bw, uint32_t x0, uint32_t y0,
                       uint32_t width, uint32_t height, const uint32_t *values);

@@ -1,3 +1,5 @@
+#include "runtime/ps2_host_file.h"
+#include "runtime/ps2_vu1_thread.h"
 #include <algorithm>
 #include <cctype>
 
@@ -413,21 +415,11 @@ namespace
         }
 
         std::memset(dst, 0, byteCount);
-        std::ifstream file(path, std::ios::binary);
-        if (!file.is_open())
+        if (ps2x::hostfile::readAt(path, offsetBytes, dst, byteCount) < 0)
         {
             g_lastCdError = -1;
             return false;
         }
-
-        file.seekg(static_cast<std::streamoff>(offsetBytes), std::ios::beg);
-        if (!file.good())
-        {
-            g_lastCdError = -1;
-            return false;
-        }
-
-        file.read(reinterpret_cast<char *>(dst), static_cast<std::streamsize>(byteCount));
         g_lastCdError = 0;
         return true;
     }
@@ -1876,20 +1868,49 @@ namespace
 
     static void applyGsDispEnv(PS2Runtime *runtime, const GsDispEnvMem &env)
     {
-        if (!runtime || !runtime->syncCoreSubsystems())
+        if (!runtime)
             return;
-        auto &regs = runtime->memory().gs();
-        regs.pmode = env.pmode;
-        regs.smode2 = env.smode2;
-        regs.dispfb1 = env.dispfb;
-        regs.display1 = env.display;
-        regs.dispfb2 = env.dispfb;
-        regs.display2 = env.display;
-        regs.bgcolor = env.bgcolor;
+        const auto apply = [runtime, env]
+        {
+            auto &regs = runtime->memory().gs();
+            regs.pmode = env.pmode;
+            regs.smode2 = env.smode2;
+            regs.dispfb1 = env.dispfb;
+            regs.display1 = env.display;
+            regs.dispfb2 = env.dispfb;
+            regs.display2 = env.display;
+            regs.bgcolor = env.bgcolor;
+        };
+        if (ps2x::vu1thread::asyncFlip())
+        {
+            // Behind the frame's drawing, in order; the game thread goes on with the next frame (ps2_vu1_thread.h).
+            if (!runtime->syncCoreSubsystems())
+                return;
+            ps2x::vu1thread::postDisplay(runtime->memory(), apply, true);
+            return;
+        }
+        ps2x::vu1thread::sync(ps2x::vu1thread::Wait::Hle);
+        if (!runtime->syncCoreSubsystems())
+            return;
+        apply();
     }
 
     static void applyGsRegPairs(PS2Runtime *runtime, const GsRegPairMem *pairs, size_t pairCount)
     {
+        if (ps2x::vu1thread::asyncFlip() && runtime && pairs && pairCount != 0u)
+        {
+            // GS register writes go behind the queued drawing, in order (as the flip, ps2_vu1_thread.h).
+            if (!runtime->syncCoreSubsystems())
+                return;
+            std::vector<GsRegPairMem> copy(pairs, pairs + pairCount);
+            ps2x::vu1thread::post(runtime->memory(), [runtime, copy = std::move(copy)]
+            {
+                for (const GsRegPairMem &p : copy)
+                    runtime->gs().writeRegister(static_cast<uint8_t>(p.reg & 0xFFu), p.value);
+            });
+            return;
+        }
+        ps2x::vu1thread::sync(ps2x::vu1thread::Wait::Hle);
         if (!runtime || !pairs || !runtime->syncCoreSubsystems())
             return;
         for (size_t i = 0; i < pairCount; ++i)

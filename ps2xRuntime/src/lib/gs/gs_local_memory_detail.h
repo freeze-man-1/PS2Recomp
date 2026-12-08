@@ -173,12 +173,9 @@ namespace GSLocalMemoryDetail
         }
     };
 
-    inline PixelWriteMask classifyAlphaTest(uint64_t testReg, uint8_t alpha, uint8_t framePsm)
+    // What is written for a pixel that fails the alpha test.
+    inline PixelWriteMask alphaFailMask(uint64_t testReg, uint8_t framePsm)
     {
-        const bool pass = passesAlphaTest(testReg, alpha);
-        if (pass)
-            return {};
-
         // TEST.AFAIL controls what happens when the alpha comparison fails.
         switch (static_cast<uint8_t>((testReg >> 12) & 0x3u))
         {
@@ -196,6 +193,13 @@ namespace GSLocalMemoryDetail
         default:
             return {false, false, false};
         }
+    }
+
+    inline PixelWriteMask classifyAlphaTest(uint64_t testReg, uint8_t alpha, uint8_t framePsm)
+    {
+        if (passesAlphaTest(testReg, alpha))
+            return {};
+        return alphaFailMask(testReg, framePsm);
     }
 
     inline bool passesDestinationAlphaTest(uint64_t testReg, uint8_t framePsm, uint32_t rawFramebufferPixel)
@@ -299,7 +303,9 @@ namespace GSLocalMemoryDetail
     {
         const float top = static_cast<float>(c00) + (static_cast<float>(c10) - static_cast<float>(c00)) * fx;
         const float bottom = static_cast<float>(c01) + (static_cast<float>(c11) - static_cast<float>(c01)) * fx;
-        return clampU8(static_cast<int>(std::lround(top + (bottom - top) * fy)));
+        // The value is a blend of 0..255 channels, so it is never below -0.5: adding 0.5 and truncating rounds
+        // like std::lround without the libm call (which shows in profiles of the web build's CPU rasterizer).
+        return clampU8(static_cast<int>(top + (bottom - top) * fy + 0.5f));
     }
 }
 

@@ -20,7 +20,7 @@ namespace ps2x::widescreen
     // PS2X_WIDESCREEN set to anything but "0" or empty.
     bool enabled();
 
-    // Set by submitPath1 while a 3D VU1 program's PATH1 packet is processed (game thread only).
+    // Set by submitPath1 while a 3D VU1 program's PATH1 packet is processed (thread-local: the thread running VU1).
     void setKick3D(bool is3D);
     bool kick3D();
 
