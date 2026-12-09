@@ -1008,6 +1008,7 @@ namespace ps2_syscalls
 }
 
 #include "ps2_sif_module_hle.h"
+#include <algorithm>
 #include <cctype>
 #include <fstream>
 #include <iterator>
@@ -1070,8 +1071,16 @@ namespace ps2_sif_module_hle
             {
                 hostPath.resize(semi);
             }
-            std::ifstream in(hostPath, std::ios::binary);
-            std::vector<uint8_t> d((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            std::ifstream in(hostPath, std::ios::binary | std::ios::ate);
+            std::vector<uint8_t> d;
+            if (in)
+            {
+                // One read (byte-by-byte iterators are slow in the web build, where each buffer refill is a proxied call).
+                d.resize(static_cast<size_t>(std::max<std::streamoff>(0, in.tellg())));
+                in.seekg(0);
+                in.read(reinterpret_cast<char *>(d.data()), static_cast<std::streamsize>(d.size()));
+                d.resize(static_cast<size_t>(in.gcount()));
+            }
             auto rd32 = [&](size_t o) -> uint32_t
             { return (o + 4 <= d.size()) ? (d[o] | (d[o + 1] << 8) | (d[o + 2] << 16) | (uint32_t(d[o + 3]) << 24)) : 0u; };
             auto rd16 = [&](size_t o) -> uint32_t

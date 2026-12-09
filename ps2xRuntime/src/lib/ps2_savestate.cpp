@@ -1011,15 +1011,17 @@ namespace ps2x::savestate
                 std::filesystem::create_directories(p.parent_path(), ec);
             const std::string tmp = path + ".tmp";
             {
-                std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+                // Unbuffered, two writes (see readFile: the web build pays for each buffered chunk).
+                std::FILE *f = std::fopen(tmp.c_str(), "wb");
                 if (!f)
                 {
                     error = "cannot write " + tmp;
                     return false;
                 }
-                f.write(reinterpret_cast<const char *>(header.data().data()), static_cast<std::streamsize>(header.data().size()));
-                f.write(reinterpret_cast<const char *>(stored.data()), static_cast<std::streamsize>(stored.size()));
-                if (!f)
+                std::setvbuf(f, nullptr, _IONBF, 0);
+                const bool ok = std::fwrite(header.data().data(), 1, header.data().size(), f) == header.data().size() &&
+                                std::fwrite(stored.data(), 1, stored.size(), f) == stored.size();
+                if (std::fclose(f) != 0 || !ok)
                 {
                     error = "writing " + tmp + " failed";
                     return false;
@@ -1036,13 +1038,27 @@ namespace ps2x::savestate
 
         bool readFile(const std::string &path, std::map<std::string, std::vector<uint8_t>> &parts, std::string &error)
         {
-            std::ifstream f(path, std::ios::binary);
+            // One read of the whole file. In the web build each buffered read of an ifstream is its own trip to the
+            // browser's storage (a few KB at a time), which made loading a 47 MB state take 15 seconds.
+            std::FILE *f = std::fopen(path.c_str(), "rb");
             if (!f)
             {
                 error = "no state in " + path;
                 return false;
             }
-            std::vector<uint8_t> file((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            std::setvbuf(f, nullptr, _IONBF, 0);
+            std::vector<uint8_t> file;
+            if (std::fseek(f, 0, SEEK_END) == 0)
+            {
+                const long size = std::ftell(f);
+                std::fseek(f, 0, SEEK_SET);
+                if (size > 0)
+                {
+                    file.resize(static_cast<size_t>(size));
+                    file.resize(std::fread(file.data(), 1, file.size(), f));
+                }
+            }
+            std::fclose(f);
             Reader h(file.data(), file.size());
             char magic[8];
             h.bytes(magic, sizeof(magic));

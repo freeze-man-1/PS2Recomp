@@ -698,12 +698,28 @@ target_include_directories(ps2_runtime PUBLIC
 
 target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ps2_settings ffmpeg ps2_iop)
 
-# Save states are compressed with zstd when it is installed (src/lib/ps2_savestate.cpp); without it they are stored raw.
-find_path(PS2X_ZSTD_INCLUDE_DIR zstd.h)
-find_library(PS2X_ZSTD_LIBRARY zstd)
-if(PS2X_ZSTD_INCLUDE_DIR AND PS2X_ZSTD_LIBRARY)
-    target_include_directories(ps2_runtime PRIVATE "${PS2X_ZSTD_INCLUDE_DIR}")
-    target_link_libraries(ps2_runtime PRIVATE "${PS2X_ZSTD_LIBRARY}")
+# Save states are compressed with zstd (src/lib/ps2_savestate.cpp). Its library is built from source here, the same on
+# every platform and in the web build (Emscripten has no zstd); a release carries the source in deps/fetchcontent.
+# PS2X_ENABLE_ZSTD=OFF stores states raw.
+option(PS2X_ENABLE_ZSTD "Compress save states with zstd" ON)
+if(PS2X_ENABLE_ZSTD)
+    include(FetchContent)
+    FetchContent_Declare(
+        zstd
+        URL "https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz"
+        URL_HASH SHA256=eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        SOURCE_SUBDIR "no-cmake" # only the sources: the library is defined below, not by zstd's own CMake files
+    )
+    FetchContent_MakeAvailable(zstd)
+    file(GLOB PS2X_ZSTD_SOURCES CONFIGURE_DEPENDS
+        "${zstd_SOURCE_DIR}/lib/common/*.c" "${zstd_SOURCE_DIR}/lib/compress/*.c" "${zstd_SOURCE_DIR}/lib/decompress/*.c")
+    add_library(ps2x_zstd STATIC ${PS2X_ZSTD_SOURCES})
+    target_include_directories(ps2x_zstd PUBLIC "${zstd_SOURCE_DIR}/lib")
+    # No assembly (huf_decompress_amd64.S), no threads: one state at a time, on any compiler and in WebAssembly.
+    target_compile_definitions(ps2x_zstd PRIVATE ZSTD_DISABLE_ASM=1 ZSTD_MULTITHREAD=0 XXH_NAMESPACE=ZSTD_)
+    set_target_properties(ps2x_zstd PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
+    target_link_libraries(ps2_runtime PRIVATE ps2x_zstd)
     target_compile_definitions(ps2_runtime PRIVATE PS2X_HAS_ZSTD=1)
 endif()
 
