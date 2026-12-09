@@ -6,6 +6,7 @@
 #include "ps2_vu1_detail.h"
 #include "ps2_vu1_native.h"
 #include "programs/auto_common.h"
+#include "../gs/gs_skin.h"
 
 #include <algorithm>
 #include <cfenv>
@@ -1966,6 +1967,79 @@ void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
         dumpRun("E", vuCode, vuData, m_state, m_state.pc, top, itop);
 }
 
+namespace
+{
+    // PS2X_GPU_SKIN=1: a skinPersp call gs/gs_skin.h covers is not run. Its packet's tag and last four vertices are
+    // written, the rest travels to the GS thread as a record (or is filled in by the front end when it decodes the
+    // packet here), and the registers the program leaves for the next call are set. False: run the program.
+    bool skinDraw(VU1State &st, uint8_t *vu, void *owner, uint64_t &cycle)
+    {
+        using namespace ps2x::skin;
+        static uint64_t calls = 0u, taken = 0u, sent = 0u, unseen = 0u, vertices = 0u;
+        static auto last = std::chrono::steady_clock::now();
+        ++calls;
+        const bool fresh = st.pc == 0u;
+        const Setup s = fresh ? setupFromMemory(vu) : setupFromRegisters(st.vf, vu);
+        const uint32_t n = st.itop, top = st.top & 0x3FFu;
+        const uint32_t out = fresh ? 565u : (static_cast<uint32_t>(st.vi[14]) & 0x3FFu);
+        static thread_local Call call;
+        const bool apart = out >= top + 5u * n || out + 1u + 3u * n <= top;
+        // 698 (guard-band clipping) only when the GS thread draws it in the shader, unclipped and unwrapped
+        // (PS2X_GPU_SKIN_SHADER): any path that has to use the packet drops the triangles the program would clip.
+        static const bool clipOk = [] { const char *e = std::getenv("PS2X_GPU_SKIN_SHADER"); return e && *e == '1'; }();
+        if (n < 5u || 5u * n > 696u || top + 5u * n > 1024u || out + 1u + 3u * n > 1024u || !apart ||
+            !prepare(vu, s, top, n, call) || (s.vi12 == 698u && !clipOk))
+            return false;
+        static thread_local std::vector<uint8_t> record;
+        if (!buildRecord(vu, call, record))
+            return false;
+        static const bool check = std::getenv("PS2X_GPU_SKIN_CHECK") && std::getenv("PS2X_GPU_SKIN_CHECK")[0] == '1';
+        if (check)
+        {
+            const size_t at = record.size();
+            record.resize(at + 48u * n);
+            for (uint32_t i = 0; i < n; ++i)
+                vertexPacket(vu, call, i, record.data() + at + 48u * i);
+        }
+        uint8_t *packet = vu + out * 16u;
+        packetTag(call, packet);
+        vertexRange(vu, call, n - 4u, 4u, packet + 16u + 48u * (n - 4u));
+        Pending pending{vu, &call, out, &record};
+        g_pending = &pending;
+        s_kickPath1(owner, out);
+        g_pending = nullptr;
+        if (!pending.used && unseen++ < 10u)
+            std::fprintf(stderr, "[gpuskin] the GS front end did not see the packet\n");
+        ++taken;
+        sent += pending.sent;
+        vertices += n;
+        if (fresh)
+        {
+            const V4 r[5] = {s.r28, s.r29, s.r30, s.r31, s.r2};
+            const int regs[5] = {28, 29, 30, 31, 2};
+            for (int k = 0; k < 5; ++k)
+                std::memcpy(st.vf[regs[k]], &r[k], 16u);
+            st.vi[13] = 430;
+            st.vi[14] = 565;
+        }
+        std::swap(st.vi[13], st.vi[14]);
+        st.vi[12] = static_cast<int32_t>(s.vi12);
+        st.vi[15] = 39;
+        st.pc = 0x2d78u;
+        cycle += 71u * n + 40u; // what the program takes, roughly
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last > std::chrono::seconds(5))
+        {
+            last = now;
+            std::fprintf(stderr, "[gpuskin] skinPersp calls %llu: skipped %llu (%llu sent to the GS thread, %.1f vertices each); filled: flags %llu prim %llu queue %llu state %llu backend %llu submit %llu\n",
+                         (unsigned long long)calls, (unsigned long long)taken, (unsigned long long)sent,
+                         taken ? double(vertices) / taken : 0.0, (unsigned long long)g_why[1], (unsigned long long)g_why[2],
+                         (unsigned long long)g_why[3], (unsigned long long)g_why[4], (unsigned long long)g_why[5], (unsigned long long)g_why[6]);
+        }
+        return true;
+    }
+}
+
 void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                          uint8_t *vuData, uint32_t dataSize,
                          GS &gs, PS2Memory *memory, uint32_t maxCycles)
@@ -2020,9 +2094,117 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
             }
             const unsigned int control = _mm_getcsr();
             _mm_setcsr(control | _MM_ROUND_TOWARD_ZERO | 0x8040u); // FTZ | DAZ
+            // PS2X_SKIN_REFCHECK=1: computes every covered skinPersp packet with gs/gs_skin.h beside the program and
+            // compares them; also times the program. PS2X_GPU_SKIN=1: covered calls skip the program (skinDraw()).
+            static const bool refCheck = std::getenv("PS2X_SKIN_REFCHECK") && std::getenv("PS2X_SKIN_REFCHECK")[0] == '1';
+            static const bool gpuSkin = std::getenv("PS2X_GPU_SKIN") && std::getenv("PS2X_GPU_SKIN")[0] == '1';
+            const bool isSkin = (gpuSkin || refCheck) && (m_state.pc == 0u || m_state.pc == 0x2d78u) &&
+                                std::strcmp(program->name, "skinPersp") == 0;
+            if (isSkin && gpuSkin && !refCheck && !verify && !(captureDir && *captureDir) &&
+                skinDraw(m_state, vuData, this, m_cycle))
+            {
+                _mm_setcsr(control);
+                resetScheduler();
+                m_state.cycles = m_cycle;
+                return;
+            }
+            static uint64_t refCovered = 0u, refBad = 0u, refCalls = 0u, refClip = 0u;
+            static std::vector<uint8_t> refMem, refPkt;
+            bool refRun = false;
+            uint32_t refOut = 0u, refN = 0u;
+            if (refCheck && isSkin)
+            {
+                ++refCalls;
+                refMem.assign(vuData, vuData + dataSize);
+                const ps2x::skin::Setup s = m_state.pc == 0u ? ps2x::skin::setupFromMemory(refMem.data())
+                                                             : ps2x::skin::setupFromRegisters(m_state.vf, refMem.data());
+                ps2x::skin::Call c;
+                refN = m_state.itop;
+                refOut = m_state.pc == 0u ? 565u : (static_cast<uint32_t>(m_state.vi[14]) & 0xFFFFu);
+                if (ps2x::skin::prepare(refMem.data(), s, m_state.top, refN, c))
+                {
+                    refRun = true;
+                    for (uint32_t i = 0; s.vi12 == 698u && i < refN && refRun; ++i)
+                        refRun = ps2x::skin::insideGuardBand(c, ps2x::skin::clipCoords(s, ps2x::skin::skinVertex(refMem.data(), c, i).p));
+                    refClip += !refRun;
+                    if (refRun)
+                    {
+                        refPkt.resize(16u + 48u * refN);
+                        ps2x::skin::packetTag(c, refPkt.data());
+                        for (uint32_t i = 0; i < refN; ++i)
+                            ps2x::skin::vertexPacket(refMem.data(), c, i, refPkt.data() + 16u + 48u * i);
+                    }
+                }
+            }
             ps2x::vu1::NativeContext context{m_state, vuData, dataSize, this, s_kickPath1};
             ps2x::vu1::autoBailed = false;
-            m_cycle += program->run(context);
+            static uint64_t skinNs = 0u, skinVerts = 0u, skinCycles = 0u, skinCallsTimed = 0u;
+            const auto tRun = isSkin ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const uint64_t ranCycles = program->run(context);
+            m_cycle += ranCycles;
+            if (refCheck && isSkin)
+            {
+                skinNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tRun).count());
+                skinVerts += before.itop;
+                skinCycles += ranCycles;
+                ++skinCallsTimed;
+            }
+            if (refRun)
+            {
+                ++refCovered;
+                uint32_t wrong = 0u;
+                for (uint32_t q = 0; q < 1u + 3u * refN; ++q)
+                {
+                    const uint32_t a = ((refOut + q) & 0x3FFu) * 16u;
+                    for (uint32_t l = 0; l < 16u; l += 4u)
+                        if (q % 3u != 1u || l != 12u) // ST.w is not written
+                            if (std::memcmp(vuData + a + l, refPkt.data() + q * 16u + l, 4u) != 0)
+                            {
+                                if (wrong == 0u && refBad < 10u)
+                                {
+                                    uint32_t x, y;
+                                    std::memcpy(&x, vuData + a + l, 4u);
+                                    std::memcpy(&y, refPkt.data() + q * 16u + l, 4u);
+                                    std::fprintf(stderr, "[skinref] first difference at qword %u lane %u: program %08x reference %08x\n", q, l / 4u, x, y);
+                                }
+                                ++wrong;
+                            }
+                }
+                if (wrong && refBad < 4u)
+                    if (const char *dir = std::getenv("PS2X_SKIN_REFCHECK_DUMP"))
+                    {
+                        char path[512];
+                        std::snprintf(path, sizeof(path), "%s/skinPersp_bad%llu.bin", dir, (unsigned long long)refBad);
+                        if (FILE *f = std::fopen(path, "wb"))
+                        {
+                            std::fwrite(&before, sizeof(before), 1, f);
+                            std::fwrite(refMem.data(), 1, refMem.size(), f);
+                            std::fwrite(vuData, 1, dataSize, f); // after the program
+                            const uint32_t csr = _mm_getcsr();
+                            std::fwrite(&csr, 4, 1, f);
+                            std::fwrite(refPkt.data(), 1, refPkt.size(), f);
+                            std::fclose(f);
+                        }
+                    }
+                if (wrong && refBad++ < 10u)
+                    std::fprintf(stderr, "[skinref] mismatch: %u words of %u vertices (pc 0x%x)\n", wrong, refN, before.pc);
+            }
+            if (refCheck)
+            {
+                static auto last = std::chrono::steady_clock::now();
+                const auto now = std::chrono::steady_clock::now();
+                if (now - last > std::chrono::seconds(5))
+                {
+                    const double secs = std::chrono::duration<double>(now - last).count();
+                    std::fprintf(stderr, "[skinref] skinPersp %.1f%% of wall time, %.0f calls/s, %.1f vertices/call, %.0f cycles/call; "
+                                         "calls %llu covered %llu bad %llu clipped %llu\n",
+                                 skinNs / 1.0e7 / secs, skinCallsTimed / secs, skinCallsTimed ? double(skinVerts) / skinCallsTimed : 0.0,
+                                 skinCallsTimed ? double(skinCycles) / skinCallsTimed : 0.0, (unsigned long long)refCalls,
+                                 (unsigned long long)refCovered, (unsigned long long)refBad, (unsigned long long)refClip);
+                    skinNs = skinVerts = skinCycles = skinCallsTimed = 0u;
+                    last = now;
+                }
+            }
             _mm_setcsr(control);
             resetScheduler();
             m_state.cycles = m_cycle;

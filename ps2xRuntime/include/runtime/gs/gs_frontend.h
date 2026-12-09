@@ -1,6 +1,7 @@
 #ifndef PS2_GS_FRONTEND_H
 #define PS2_GS_FRONTEND_H
 
+#include <atomic>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -130,6 +131,13 @@ public:
     void setDebugHistoryPaused(bool paused);
     bool getPreferredDisplaySource(GSFrameReg &outSource, uint32_t &outDestFbp) const;
     void latchHostPresentationFrame();
+    // latchHostPresentationFrame() in two steps: the latch (a point in the GS command order) and the present that
+    // shows it. With the VU1 thread the latch is posted from that thread at the vertical blank's place in its queue
+    // (ps2_runtime.cpp, postVBlankLatch) and the host presents it. False: nothing to present.
+    bool postPresentationLatch(GSPresentationRequest &request);
+    void finishHostPresentation(const GSPresentationRequest &request);
+    // DISPFB1 ^ (DISPFB2 << 1) of the last latched present: which picture reached the screen (PS2X_PERF_LOG fps).
+    uint64_t presentedDisplayKey() const { return m_presentedDisplayKey.load(std::memory_order_relaxed); }
     bool copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
                                           uint32_t &outWidth,
                                           uint32_t &outHeight,
@@ -230,6 +238,7 @@ private:
     int m_vtxCount = 0;
     int m_vtxIndex = 0;
 
+    std::atomic<uint64_t> m_presentedDisplayKey{0u};
     std::vector<uint8_t> m_displaySnapshot;
     std::mutex m_snapshotMutex;
     uint32_t m_lastDisplayBaseBytes = 0;

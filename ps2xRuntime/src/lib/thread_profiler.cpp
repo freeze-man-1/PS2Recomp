@@ -6,6 +6,8 @@
 // functions (memcpy, memcmp, memset, memmove): their return address is still on top of the stack.
 // PS2X_PROFILE_STACK=1 instead reports the caller of every hot function: the first word on the interrupted
 // stack that points just after a call instruction in the executable (no unwinding, safe in the handler).
+// PS2X_PROFILE_OUTER=1 names each sample by the function its code was inlined into (by default the innermost
+// inlined function, so a resize() inlined in several places shows as one std::vector function).
 #include <dlfcn.h>
 #include <link.h>
 #include <signal.h>
@@ -27,6 +29,11 @@
 #include <unordered_map>
 #include <vector>
 
+namespace ps2x::perf
+{
+    extern std::atomic<uint64_t> profileVblank; // EeScheduler.cpp
+}
+
 namespace
 {
     constexpr size_t kSlots = 1u << 16;
@@ -35,7 +42,19 @@ namespace
     std::atomic<uint64_t> g_dropped{0};
     std::atomic<uint64_t> g_samples{0};
     bool g_callers = false;
+    // PS2X_PROFILE_RAW=<file>: every sample as (vertical blank, pc, caller), written at each report, to profile
+    // heavy frames apart from the others (match with the [ft] lines of PS2X_FRAME_TRACE=1).
+    struct RawSample
+    {
+        uint64_t vblank, pc, caller, caller2;
+    };
+    constexpr size_t kRawMax = 1u << 20;
+    RawSample *g_raw = nullptr;
+    std::atomic<size_t> g_rawCount{0};
+    size_t g_rawWritten = 0;
+    FILE *g_rawFile = nullptr;
     bool g_stack = false; // callers by stack scan, for every function
+    bool g_outer = false; // PS2X_PROFILE_OUTER=1: name samples by the function code was inlined into
     uintptr_t g_textLo = 0, g_textHi = 0; // the executable's code
 
     bool afterCall(uintptr_t r)
@@ -92,14 +111,29 @@ namespace
 #endif
         g_samples.fetch_add(1, std::memory_order_relaxed);
 #if defined(__x86_64__)
-        if (g_stack)
+        if (g_stack || g_raw)
         {
             const auto *sp = reinterpret_cast<const uintptr_t *>(uc->uc_mcontext.gregs[REG_RSP]);
-            uintptr_t caller = 0;
-            for (int k = 0; k < 96 && caller == 0; ++k)
+            uintptr_t caller = 0, caller2 = 0;
+            int k = 0;
+            for (; k < 96 && caller == 0; ++k)
                 if (afterCall(sp[k]))
                     caller = sp[k];
-            countCaller(pc, caller);
+            if (g_raw)
+                for (; k < 160 && caller2 == 0; ++k)
+                    if (afterCall(sp[k]))
+                        caller2 = sp[k];
+            if (g_stack)
+                countCaller(pc, caller);
+            if (g_raw)
+            {
+                const size_t n = g_rawCount.load(std::memory_order_relaxed);
+                if (n < kRawMax)
+                {
+                    g_raw[n] = {ps2x::perf::profileVblank.load(std::memory_order_relaxed), pc, caller, caller2};
+                    g_rawCount.store(n + 1u, std::memory_order_release);
+                }
+            }
         }
         else if (g_callers)
             countCaller(pc, *reinterpret_cast<const uintptr_t *>(uc->uc_mcontext.gregs[REG_RSP]));
@@ -131,6 +165,19 @@ namespace
     {
         std::unordered_map<uintptr_t, std::string> out;
         std::map<std::string, std::vector<std::pair<uintptr_t, uintptr_t>>> byModule; // file -> (pc, offset)
+        // Names from another module get its file name: in a stripped library (the GL driver) its own code is named
+        // after whatever symbol it exports before it (libgallium: __vaDriverInit_1_23, and its own
+        // std::vector<unsigned int>::_M_default_append), which reads like code of ours.
+        Dl_info self{};
+        const std::string selfFile = dladdr(reinterpret_cast<void *>(&g_stack), &self) && self.dli_fname ? self.dli_fname : "";
+        auto label = [&](std::string name, const char *file) {
+            if (file && selfFile != file)
+            {
+                const char *slash = std::strrchr(file, '/');
+                name += std::string(" [") + (slash ? slash + 1 : file) + "]";
+            }
+            return name;
+        };
         for (uintptr_t pc : pcs)
         {
             Dl_info info{};
@@ -141,7 +188,7 @@ namespace
             }
             if (info.dli_sname)
             {
-                out[pc] = info.dli_sname;
+                out[pc] = label(info.dli_sname, info.dli_fname);
                 continue;
             }
             byModule[info.dli_fname].emplace_back(pc, pc - reinterpret_cast<uintptr_t>(info.dli_fbase));
@@ -166,7 +213,7 @@ namespace
                     size_t k = 0;
                     std::string last;
                     bool have = false, nameNext = false;
-                    auto finish = [&] { if (have && k < list.size()) out[list[k++].first] = last == "??" || last.empty() ? "?" : last; };
+                    auto finish = [&] { if (have && k < list.size()) out[list[k++].first] = last == "??" || last.empty() ? "?" : label(last, file.c_str()); };
                     while (std::fgets(line, sizeof(line), p))
                     {
                         std::string s(line);
@@ -205,6 +252,8 @@ namespace
                         const char *slash = std::strrchr(file.c_str(), '/');
                         name = std::string("[") + (slash ? slash + 1 : file.c_str()) + "]";
                     }
+                    else
+                        name = label(name, file.c_str());
                     out[pc] = name;
                 }
                 pclose(p);
@@ -230,13 +279,34 @@ namespace
                     delta.emplace_back(pc, c - last[i]);
                 last[i] = c;
             }
+            if (g_raw && g_rawFile)
+            {
+                const size_t end = g_rawCount.load(std::memory_order_acquire);
+                std::vector<uintptr_t> rawPcs;
+                for (size_t k = g_rawWritten; k < end; ++k)
+                {
+                    rawPcs.push_back(g_raw[k].pc);
+                    if (g_raw[k].caller)
+                        rawPcs.push_back(g_raw[k].caller - 1u);
+                    if (g_raw[k].caller2)
+                        rawPcs.push_back(g_raw[k].caller2 - 1u);
+                }
+                const auto rawNames = resolve(rawPcs);
+                auto nameOf = [&](uintptr_t pc) { auto it = rawNames.find(pc); return it != rawNames.end() ? it->second : std::string("?"); };
+                for (size_t k = g_rawWritten; k < end; ++k)
+                    std::fprintf(g_rawFile, "%llu\t%s\t%s\t%s\n", (unsigned long long)g_raw[k].vblank, nameOf(g_raw[k].pc).c_str(),
+                                 g_raw[k].caller ? nameOf(g_raw[k].caller - 1u).c_str() : "-",
+                                 g_raw[k].caller2 ? nameOf(g_raw[k].caller2 - 1u).c_str() : "-");
+                std::fflush(g_rawFile);
+                g_rawWritten = end;
+            }
             const uint64_t samples = g_samples.load();
             const uint64_t n = samples - lastSamples;
             lastSamples = samples;
             std::vector<uintptr_t> pcs;
             for (const auto &d : delta)
                 pcs.push_back(d.first);
-            const auto names = resolve(pcs);
+            const auto names = resolve(pcs, g_outer);
             std::unordered_map<std::string, uint64_t> byName;
             for (const auto &[pc, c] : delta)
                 byName[names.count(pc) ? names.at(pc) : "?"] += c;
@@ -307,8 +377,15 @@ namespace ps2x
         if (std::strcmp(which && *which ? which : "game", thread) != 0)
             return;
         g_stack = std::getenv("PS2X_PROFILE_STACK") != nullptr;
+        g_outer = std::getenv("PS2X_PROFILE_OUTER") != nullptr;
+        if (const char *raw = std::getenv("PS2X_PROFILE_RAW"); raw && *raw)
+        {
+            g_rawFile = std::fopen(raw, "w");
+            if (g_rawFile)
+                g_raw = new RawSample[kRawMax];
+        }
         g_callers = g_stack || std::getenv("PS2X_PROFILE_CALLERS") != nullptr;
-        if (g_stack)
+        if (g_stack || g_raw)
             dl_iterate_phdr([](dl_phdr_info *info, size_t, void *) -> int {
                 if (info->dlpi_name && info->dlpi_name[0])
                     return 0; // the executable comes first, with an empty name

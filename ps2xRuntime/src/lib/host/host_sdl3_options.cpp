@@ -40,10 +40,15 @@
 #include <unistd.h>
 #endif
 
+namespace ps2x::vblatch
+{
+    extern std::atomic<uint64_t> g_skipped; // ps2_runtime.cpp: vertical blanks whose picture was skipped
+}
+
 namespace ps2x::perf
 {
     extern std::atomic<uint64_t> latchWaitNs, latchWaitMaxNs, presentWaitNs, hostLockWaitMaxNs, hostLockHoldMaxNs; // gs_gpu_backend.cpp
-    extern std::atomic<uint64_t> ringFullNs, gsIdleNs; // gs_gpu_backend.cpp
+    extern std::atomic<uint64_t> ringFullNs, gsIdleNs, webFramesShown; // gs_gpu_backend.cpp
     extern std::atomic<uint64_t> eeIdleNs;             // EeScheduler.cpp
     extern std::atomic<uint64_t> loopWaitMaxNs, loopBeginMaxNs, loopReadMaxNs, loopPresentMaxNs; // ps2_runtime.cpp
 }
@@ -372,6 +377,72 @@ namespace ps2x::options
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Wider 3D view; menus and text keep their 4:3 shape in the middle. Movies and 2D screens stay 4:3.\n"
                                   "Best with an internal resolution of 2x or more.");
+        }
+
+        // The runtime switches (settings::switches()): one checkbox each, by group. All of them apply after a restart.
+        bool switchesChanged(const Settings &s)
+        {
+            for (const settings::Switch &w : settings::switches())
+                if (!settings::switchFromOutside(w) && settings::switchValue(s, w) != settings::switchRunning(w))
+                    return true;
+            return false;
+        }
+
+        void drawPerformance(Settings &s)
+        {
+            ImGui::TextDisabled("These apply after a restart%s.",
+#if defined(__EMSCRIPTEN__)
+                                " (the page reloads)"
+#else
+                                ""
+#endif
+            );
+            const char *group = nullptr;
+            for (const settings::Switch &w : settings::switches())
+            {
+                if (!group || std::strcmp(group, w.group) != 0)
+                {
+                    group = w.group;
+                    ImGui::SeparatorText(group);
+                }
+                const bool outside = settings::switchFromOutside(w);
+                const settings::Switch *needs = nullptr;
+                if (w.needs)
+                    for (const settings::Switch &o : settings::switches())
+                        if (std::strcmp(o.env, w.needs) == 0)
+                            needs = &o;
+                const bool blocked = needs && !settings::switchValue(s, *needs);
+                bool on = outside ? settings::switchRunning(w) : settings::switchValue(s, w);
+                ImGui::BeginDisabled(outside || blocked);
+                if (ImGui::Checkbox(w.label, &on))
+                {
+                    if (on == settings::switchDefault(w))
+                        s.erase(std::string("switches.") + w.env); // back to the default: follow it if it changes
+                    else
+                        s.setBool(std::string("switches.") + w.env, on);
+                    g_dirty = true;
+                }
+                ImGui::EndDisabled();
+                if (!outside && on != settings::switchRunning(w))
+                {
+                    ImGui::SameLine();
+                    ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "(after restart)");
+                }
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                {
+                    std::string tip = w.tip;
+                    tip += std::string("\n\n") + w.env + ", default " + (settings::switchDefault(w) ? "on" : "off") + ".";
+                    if (outside)
+#if defined(__EMSCRIPTEN__)
+                        tip += "\nSet in the page address: remove it there to choose here.";
+#else
+                        tip += "\nSet on the command line or in the environment: that wins over this menu.";
+#endif
+                    if (blocked)
+                        tip += std::string("\nNeeds \"") + needs->label + "\".";
+                    ImGui::SetTooltip("%s", tip.c_str());
+                }
+            }
         }
 
         void drawAudio(Settings &s)
@@ -820,11 +891,13 @@ namespace ps2x::options
             if (now - p.lastNs < 1'000'000'000ull)
                 return;
             const double seconds = static_cast<double>(now - p.lastNs) / 1.0e9;
-            char head[480];
-            std::snprintf(head, sizeof(head), "[perf] t=%.1f fps=%.1f speed=%.0f%% shown=%.1f gap=%.1fms missed=%llu gsWait=%.0fms(max %.1f) gsFull=%.0fms gsIdle=%.0f%% eeIdle=%.0f%% snapWait=%.0fms loopMax(wait/begin/read/present)=%.1f/%.1f/%.1f/%.1fms lockMax(wait/hold)=%.1f/%.1fms",
+            char head[560];
+            std::snprintf(head, sizeof(head), "[perf] t=%.1f fps=%.1f speed=%.0f%% shown=%.1f gap=%.1fms missed=%llu skipped=%llu drawn=%llu gsWait=%.0fms(max %.1f) gsFull=%.0fms gsIdle=%.0f%% eeIdle=%.0f%% snapWait=%.0fms loopMax(wait/begin/read/present)=%.1f/%.1f/%.1f/%.1fms lockMax(wait/hold)=%.1f/%.1fms",
                           static_cast<double>(now - p.startNs) / 1.0e9, p.flips / seconds,
                           (vsyncTick - p.lastVsync) / seconds / 59.94 * 100.0, p.presents / seconds, p.maxGapNs / 1.0e6,
-                          static_cast<unsigned long long>(p.lateVsyncs), ps2x::perf::latchWaitNs.exchange(0u) / 1.0e6,
+                          static_cast<unsigned long long>(p.lateVsyncs),
+                          static_cast<unsigned long long>(ps2x::vblatch::g_skipped.exchange(0u)),
+                          static_cast<unsigned long long>(ps2x::perf::webFramesShown.exchange(0u)), ps2x::perf::latchWaitNs.exchange(0u) / 1.0e6,
                           ps2x::perf::latchWaitMaxNs.exchange(0u) / 1.0e6, ps2x::perf::ringFullNs.exchange(0u) / 1.0e6,
                           ps2x::perf::gsIdleNs.exchange(0u) / 1.0e7 / seconds, ps2x::perf::eeIdleNs.exchange(0u) / 1.0e7 / seconds,
                           ps2x::perf::presentWaitNs.exchange(0u) / 1.0e6,
@@ -989,6 +1062,11 @@ namespace ps2x::options
                     drawGame(s);
                     ImGui::EndTabItem();
                 }
+                if (ImGui::BeginTabItem("Performance"))
+                {
+                    drawPerformance(s);
+                    ImGui::EndTabItem();
+                }
                 ImGui::EndTabBar();
             }
             if (s.values() != before)
@@ -1001,11 +1079,11 @@ namespace ps2x::options
                                  (g_startRenderer == "gpu" && std::clamp(s.getInt("display.render_scale", 1), 1, 4) != g_startScale) ||
                                  s.getBool("display.widescreen", false) != g_startWide ||
                                  (g_startRenderer == "gpu" && s.get("display.fog_quality", "auto") != g_startFog) ||
-                                 s.get("game.language", g_startLanguage) != g_startLanguage;
+                                 s.get("game.language", g_startLanguage) != g_startLanguage || switchesChanged(s);
             ImGui::Separator();
             if (restart)
             {
-                ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Restart the game to apply the renderer, resolution, fog quality or language.");
+                ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Restart the game to apply the renderer, resolution, fog quality, language or performance switches.");
                 if (settings::canRestart())
                 {
                     if (ImGui::Button("Restart now"))

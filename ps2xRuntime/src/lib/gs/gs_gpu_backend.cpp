@@ -14,9 +14,30 @@
 // blend factors above 1.0 saturate, partial-byte FBMSK writes the whole channel, triangle edges
 // follow GL's top-left rule instead of the CPU path's inclusive edges.
 
+#include "runtime/ps2_vu1_thread.h"
 #include "ThreadNaming.h"
 #include "runtime/gs/gs_gpu_backend.h"
 #include "runtime/gs/gs_packed.h"
+#include "gs_skin.h"
+// skinPersp 698 records (gs_skin.h unwrappedXYW): the screen positions of triangle `tri` of the strip (vertices
+// tri .. tri + 2) without the 12.4 wrap, so that the GPU clips what the program would have. False when a vertex is
+// behind the camera: the triangle is not drawn.
+static inline bool skinUnwrap(GSVertex *v3, const float *xyw, uint32_t tri)
+{
+    for (uint32_t k = 0; k < 3u; ++k)
+    {
+        const float *p = xyw + 3u * (tri + k);
+        if (!(p[2] > 0.0f))
+            return false;
+        v3[k].x = static_cast<float>(ps2x::skin::ftoi4(p[0])) / 16.0f;
+        v3[k].y = static_cast<float>(ps2x::skin::ftoi4(p[1])) / 16.0f;
+    }
+    return true;
+}
+
+#if !defined(__EMSCRIPTEN__)
+#include <xmmintrin.h>
+#endif
 
 #include "ps2_host_backend.h"
 #include "runtime/gs/ps2_gs_common.h"
@@ -25,6 +46,38 @@
 #include "runtime/ps2_gl.h"
 #if defined(__EMSCRIPTEN__)
 #include <emscripten.h>
+#include <emscripten/threading.h>
+#include <climits>
+#include <pthread.h>
+
+// Direct display (GsCommandThread, PS2X_WEB_DIRECT): the GS thread runs as tasks of its worker's event loop.
+extern "C" void ps2x_gs_tick(void *thread);
+extern "C" void ps2x_gs_show();
+// The next tick as soon as possible: a MessageChannel message (setTimeout is clamped to 4 ms when nested).
+EM_JS(void, ps2x_gs_post_tick, (void *thread), {
+    var port = globalThis.ps2xGsPort;
+    if (!port)
+    {
+        var ch = new MessageChannel();
+        ch.port1.onmessage = function(e) { _ps2x_gs_tick(e.data); };
+        port = globalThis.ps2xGsPort = ch.port2;
+    }
+    port.postMessage(thread);
+});
+// The next tick when `word` (the ring's write counter, low half) changes from `value`, or after `ms`.
+EM_JS(void, ps2x_gs_wait_tick, (void *thread, void *word, int value, double ms), {
+    var w = Atomics.waitAsync(HEAP32, word >> 2, value, ms);
+    if (w.async)
+        w.value.then(function() { _ps2x_gs_tick(thread); });
+    else
+        globalThis.ps2xGsPort.postMessage(thread);
+});
+// Draw the next snapshot at the display's next refresh (ps2x_gs_show).
+EM_JS(void, ps2x_gs_request_show, (), { requestAnimationFrame(function() { _ps2x_gs_show(); }); });
+EM_JS(int, ps2x_gs_direct_supported, (), {
+    return typeof Atomics.waitAsync == "function" && typeof requestAnimationFrame == "function" &&
+           typeof MessageChannel == "function" ? 1 : 0;
+});
 #endif
 #if defined(__linux__)
 #include <pthread.h>
@@ -57,6 +110,8 @@ namespace ps2x::perf
     // The game thread's wait for room in the GS command ring (the GS thread is behind), and the GS thread's time
     // with nothing to do.
     std::atomic<uint64_t> ringFullNs{0u}, gsIdleNs{0u};
+    // Web direct display: frames the GS thread drew into the page's canvas.
+    std::atomic<uint64_t> webFramesShown{0u};
 }
 
 namespace
@@ -126,6 +181,9 @@ namespace
 #define kTextureBudgetBytes textureBudgetBytes()
 
     std::atomic<GSGpuBackend *> g_active{nullptr};
+#if defined(__EMSCRIPTEN__)
+    std::atomic<bool> g_webDirect{false}; // the GS thread draws frames straight into the page's #screen
+#endif
 
     bool isIndexedPsm(uint8_t psm)
     {
@@ -241,7 +299,7 @@ namespace
 
     // `pixels` is a decoded kGlyphCell-square texture. When it is a known glyph (two colours, its ink's key in the
     // table), fills `out` with it at the table's scale: each texel blends the two colours by coverage.
-    bool hdGlyph(const HdGlyphs &g, const std::vector<uint32_t> &pixels, std::vector<uint32_t> &out)
+    bool hdGlyph(const HdGlyphs &g, const GSWords &pixels, std::vector<uint32_t> &out)
     {
         constexpr uint32_t N = kGlyphCell;
         uint32_t on = 0u, off = 0u;
@@ -548,9 +606,9 @@ namespace
         uint32_t fullW = 0u, fullH = 0u; // UploadTexture: allocation size (w x h is the decoded part)
         uint32_t id = 0u;
         bool depth = false;
-        std::vector<uint32_t> pixels;
-        std::vector<uint8_t> indexes;            // UploadTexture: palette indexes instead of pixels (a GL_R8 texture)
-        std::vector<std::vector<uint32_t>> mips; // UploadTexture: levels 1.. (whole)
+        GSWords pixels;                          // gs_words.h: resize() does not zero-fill
+        GSBytes indexes;                         // UploadTexture: palette indexes instead of pixels (a GL_R8 texture)
+        std::vector<GSWords> mips;               // UploadTexture: levels 1.. (whole)
         uint32_t hd = 0u;                        // UploadTexture: hdPixels holds the texture at this scale (a glyph)
         std::vector<uint32_t> hdPixels;
         DrawState draw{};
@@ -558,6 +616,7 @@ namespace
         int32_t box[4] = {0, 0, -1, -1}; // Draw: pixels its primitives cover (inclusive, scissored)
         float clear[4] = {};
         int32_t colorMask = 0xF;
+        bool skin = false; // Draw: first/count are vertices of the skinning pass (Replayer::skinVbo), not of verts
     };
 
     struct Stats
@@ -794,6 +853,9 @@ struct GSGpuBackend::Recorder
     std::vector<Command> cmds;
     std::vector<GpuVertex> verts;
     std::vector<GpuVertex> runVerts; // recordRun(): a run's vertices before its checks pass
+    // recordSkinned(): skinPersp records for the skinning pass (gs_skin.h appendGpu), replayed with cmds.
+    ps2x::skin::Words skinData, skinSlots;
+    std::vector<GpuVertex> skinExpect; // PS2X_GPU_SKIN_SHADER_CHECK=1: the CPU's vertices for each slot
     bool lastDrawMergeable = false;
     // Without framebuffer fetch an accurate draw's primitives must not overlap (each pixel reads the destination
     // as it was before the draw). Its triangles are kept here so that a new one is tested against them exactly:
@@ -919,7 +981,7 @@ struct GSGpuBackend::Recorder
     std::array<uint32_t, 2> clutCbp{};
     std::array<uint16_t, 512> clut{}; // mirror of GSLocalMemory::m_clut
     uint64_t clutGen = 0u;
-    std::vector<uint32_t> clutRect;
+    GSWords clutRect;
     // Palette textures of indexed textures kept as indexes (TexEntry::indexes), by CLUT content and lookup mode.
     std::unordered_map<PaletteKey, PaletteEntry, PaletteKeyHash> palettes;
     PaletteKey lastPaletteKey{};
@@ -2803,7 +2865,7 @@ struct GSGpuBackend::Recorder
         const bool mergeable = ds.afail == 0;
         if (lastDrawMergeable && !cmds.empty() && cmds.back().type == Command::Type::Draw &&
             ((dsIsLastFast && fastCmdIndex == cmds.size() - 1u) || std::memcmp(&cmds.back().draw, &ds, sizeof(ds)) == 0) &&
-            cmds.back().first + cmds.back().count == firstVertex)
+            !cmds.back().skin && cmds.back().first + cmds.back().count == firstVertex)
         {
             Command &last = cmds.back();
             const bool overlaps = bx0 <= last.box[2] && bx1 >= last.box[0] && by0 <= last.box[3] && by1 >= last.box[1];
@@ -2865,7 +2927,8 @@ struct GSGpuBackend::Recorder
             return fastValid && !hostTransferActive && genCounter == fastGen && clutGen == fastClutGen &&
                    fastDs.surface == writerColor && fastDs.depth == writerDepth && transferDirty.none() &&
                    lastDrawMergeable && !cmds.empty() && fastCmdIndex == cmds.size() - 1u &&
-                   cmds.back().type == Command::Type::Draw && cmds.back().first + cmds.back().count == verts.size();
+                   cmds.back().type == Command::Type::Draw && !cmds.back().skin &&
+                   cmds.back().first + cmds.back().count == verts.size();
         };
         if (count == 0u || g_dumpFbp >= 0 || g_dumping.load(std::memory_order_relaxed) || !syncHook || !fastNow() ||
             (fastDs.accurate && !g_fbFetch.load(std::memory_order_relaxed)))
@@ -2972,6 +3035,153 @@ struct GSGpuBackend::Recorder
         stats.prims += count;
         return true;
     }
+
+    // A skinPersp record whose first triangle record() just took (PS2X_GPU_SKIN_SHADER): when that left the fast
+    // state in place, the whole strip becomes a draw of the skinning pass's vertices, computed on the GPU at replay
+    // (Replayer::skinPass). The checks record() makes per triangle run once over a box that holds every vertex
+    // (gs_skin.h screenBounds), as recordRun() does over its run's box. False changes nothing but the box and
+    // freshness work: the caller then records the rest on the CPU.
+    bool recordSkinned(GSLocalMemory &mem, const GSPrimitiveBatch &batch, const uint8_t *rec, size_t bytes, uint32_t tris,
+                       const float sb[4])
+    {
+        const GSDrawState &st = batch.state;
+        auto fastNow = [&]
+        {
+            return fastValid && !hostTransferActive && genCounter == fastGen && clutGen == fastClutGen &&
+                   fastDs.surface == writerColor && fastDs.depth == writerDepth && transferDirty.none() &&
+                   !cmds.empty() && fastCmdIndex == cmds.size() - 1u && cmds.back().type == Command::Type::Draw &&
+                   !cmds.back().skin && cmds.back().count >= 3u && cmds.back().first + cmds.back().count == verts.size() &&
+                   pendingFirst == kNoPending;
+        };
+        const bool fetch = g_fbFetch.load(std::memory_order_relaxed);
+        if (tris == 0u || g_dumpFbp >= 0 || g_dumping.load(std::memory_order_relaxed) || !syncHook || !fastNow() ||
+            (fastDs.accurate && !fetch) || fastDs.afail != 0 || fastDs.topology != 0)
+            return false;
+        const GSContext &ctx = st.context;
+        if (((ctx.test >> 17) & 3u) == 0u || st.prim.type != GS_PRIM_TRISTRIP || (st.prim.tme && st.prim.fst))
+            return false;
+        const bool textured = st.prim.tme;
+        if (textured && (!fastTex || fastTex->decodedW < st.textureWidth || fastTex->decodedH < st.textureHeight))
+            return false;
+        const DrawState ds = fastDs;
+        const uint32_t ofxI = ctx.xyoffset.ofx >> 4, ofyI = ctx.xyoffset.ofy >> 4;
+        const float ofx = static_cast<float>(ofxI), ofy = static_cast<float>(ofyI);
+        // As recordRun's per-triangle boxes (x - ofx + 0.5, floor / ceil), a pixel wider for the GPU's rounding.
+        const int32_t bx0 = std::max(ds.scissor[0], static_cast<int32_t>(std::floor(sb[0] - ofx + 0.5f)) - 1);
+        const int32_t by0 = std::max(ds.scissor[1], static_cast<int32_t>(std::floor(sb[1] - ofy + 0.5f)) - 1);
+        const int32_t bx1 = std::min(ds.scissor[2], static_cast<int32_t>(std::ceil(sb[2] - ofx + 0.5f)) + 1);
+        const int32_t by1 = std::min(ds.scissor[3], static_cast<int32_t>(std::ceil(sb[3] - ofy + 0.5f)) + 1);
+        const bool anyDrawn = bx0 <= bx1 && by0 <= by1;
+        const int32_t color = ds.surface, depth = ds.depth;
+        if (anyDrawn)
+        {
+            growBox(static_cast<float>(bx0), static_cast<float>(by0), static_cast<float>(bx1), static_cast<float>(by1), ds);
+            ensureFresh(mem, color, bx0, by0, bx1, by1, "draw");
+            if (depth >= 0)
+                ensureFresh(mem, depth, bx0, by0, bx1, by1, "draw-depth");
+        }
+        if (depth >= 0 && ds.depthWrite)
+            writerDepthWrites = true;
+        const bool texOk = !textured || (fastTex->checkedAt == genCounter &&
+                                         !(writerHasBox && (currentWriterPages() & fastTex->pages).any()));
+        if (!fastNow() || !texOk)
+            return false;
+        if (textured)
+        {
+            fastTex->lastUse = ++useCounter;
+            stats.texHits += tris;
+        }
+        if (anyDrawn)
+        {
+            markGpuDirty(color, bx0, by0, bx1, by1);
+            if (depth >= 0 && ds.depthWrite)
+                markGpuDirty(depth, bx0, by0, bx1, by1);
+        }
+        const uint32_t first = static_cast<uint32_t>(skinSlots.size() / 2u);
+        const uint32_t added = ps2x::skin::appendGpu(rec, bytes, ofxI, ofyI, skinData, skinSlots);
+        if (added != 3u * tris) // appendGpu added nothing
+            return false;
+        static const bool check = [] { const char *e = std::getenv("PS2X_GPU_SKIN_SHADER_CHECK"); return e && *e == '1'; }();
+        if (check)
+        {
+            static thread_local std::vector<uint8_t> scratch(16384), packet;
+            static thread_local std::vector<float> xyw;
+#if !defined(__EMSCRIPTEN__)
+            const unsigned int control = _mm_getcsr();
+            _mm_setcsr(control | _MM_ROUND_TOWARD_ZERO | 0x8040u);
+#endif
+            ps2x::skin::decodeRecord(rec, bytes, scratch.data(), packet, &xyw);
+#if !defined(__EMSCRIPTEN__)
+            _mm_setcsr(control);
+#endif
+            uint32_t tri = 0u;
+            GSPackedState s0{};
+            s0.type = GS_PRIM_TRISTRIP;
+            s0.keepZ = gsKeepZFraction();
+            const uint8_t regs[3] = {2u, 1u, 4u};
+            gsDecodePacked(s0, packet.data(), regs, 3u, static_cast<uint32_t>(packet.size() / 48u), [&](const GSVertex *in)
+            {
+                GSVertex v3[3] = {in[0], in[1], in[2]};
+                if (!xyw.empty())
+                    skinUnwrap(v3, xyw.data(), tri); // the shader draws a triangle behind the camera as it is
+                ++tri;
+                for (int k = 0; k < 3; ++k)
+                {
+                    const GSVertex &v = v3[k];
+                    skinExpect.push_back(GpuVertex{v.x - ofx + 0.5f, v.y - ofy + 0.5f, static_cast<float>(v.z), v.r, v.g, v.b,
+                                                   v.a, v.s, v.t, v.q, v.fog, {}});
+                }
+            });
+        }
+        // The first triangle is drawn by the pass with the rest: take it out of the draw record() put it in.
+        {
+            Command &last = cmds.back();
+            last.count -= 3u;
+            verts.resize(verts.size() - 3u);
+            if (last.count == 0u)
+            {
+                cmds.pop_back();
+                --stats.draws;
+            }
+        }
+        fastCmdIndex = SIZE_MAX;
+        openTris.clear();
+        openTrisOk = false;
+        stats.prims += tris;
+        ++skinStats.records;
+        skinStats.slots += added;
+        if (!cmds.empty() && cmds.back().type == Command::Type::Draw && cmds.back().skin &&
+            cmds.back().first + cmds.back().count == first && std::memcmp(&cmds.back().draw, &ds, sizeof(ds)) == 0 &&
+            (!ds.accurate || fetch))
+        {
+            Command &last = cmds.back();
+            last.count += added;
+            last.box[0] = std::min(last.box[0], bx0);
+            last.box[1] = std::min(last.box[1], by0);
+            last.box[2] = std::max(last.box[2], bx1);
+            last.box[3] = std::max(last.box[3], by1);
+            return true;
+        }
+        Command c;
+        c.type = Command::Type::Draw;
+        c.draw = ds;
+        c.first = first;
+        c.count = added;
+        c.skin = true;
+        c.box[0] = bx0;
+        c.box[1] = by0;
+        c.box[2] = bx1;
+        c.box[3] = by1;
+        cmds.push_back(std::move(c));
+        lastDrawMergeable = true;
+        ++stats.draws;
+        ++skinStats.draws;
+        return true;
+    }
+    struct SkinStats
+    {
+        uint64_t records = 0u, slots = 0u, draws = 0u;
+    } skinStats;
 
     void pushQuad(GpuVertex base, float x0, float y0, float x1, float y1, float s0, float t0, float s1, float t1)
     {
@@ -3096,6 +3306,102 @@ void main()
     vFog = aFog;
     vZ = aPos.z;
 }
+)";
+
+    // The skinning pass (PS2X_GPU_SKIN_SHADER): skinPersp (gs_skin.h) for one triangle corner per vertex, captured
+    // by transform feedback as a GpuVertex (position, RGBA bytes, STQ, fog byte) into Replayer::skinVbo. uSkinSlots
+    // holds per corner the texel of its strip vertex and of its record's header in uSkinData (gs_skin.h appendGpu).
+    // The arithmetic is the C++ version's without its VU rounding: positions agree to about 1/16 pixel.
+    const char *kSkinVertexShader = R"(#version 300 es
+precision highp float;
+precision highp int;
+precision highp usampler2D;
+uniform usampler2D uSkinData;
+uniform usampler2D uSkinSlots;
+out vec3 oPos;
+flat out uint oCol;
+out vec3 oSTQ;
+flat out uint oFog;
+uvec4 D(int i) { return texelFetch(uSkinData, ivec2(i & 2047, i >> 11), 0); }
+vec4 F(int i) { return uintBitsToFloat(D(i)); }
+float daz(uint b) { return (b & 0x7F800000u) == 0u ? 0.0 : uintBitsToFloat(b); }
+int ftoi4(float f) { return int(clamp(f * 16.0, -2147483648.0, 2147483520.0)); }
+void main()
+{
+    uvec2 slot = texelFetch(uSkinSlots, ivec2(gl_VertexID & 2047, gl_VertexID >> 11), 0).xy;
+    int v = int(slot.x), h = int(slot.y);
+    uvec4 misc = D(h + 7);
+    int pal = int(misc.z);
+    vec4 P = F(v), UV = F(v + 1);
+    vec4 C = vec4(ivec4(D(v + 2)));
+    vec4 N = vec4(ivec4(D(v + 3))) * 0.0078125;
+    uvec4 wb = D(v + 4);
+    vec4 W = vec4(daz(wb.x), daz(wb.y), daz(wb.z), daz(wb.w));
+    ivec4 b = pal + ivec4((696u + (wb & 0xFFFFu)) & 0x3FFu);
+    vec4 M[4];
+    for (int r = 0; r < 4; ++r)
+        M[r] = ((F(b.x + r) * W.x + F(b.y + r) * W.y) + F(b.z + r) * W.z) + F(b.w + r) * W.w;
+    vec3 p = ((M[3].xyz + M[0].xyz * P.x) + M[1].xyz * P.y) + M[2].xyz * P.z;
+    vec3 n = (M[0].xyz * N.x + M[1].xyz * N.y) + M[2].xyz * N.z;
+    for (int l = 0; l < int(misc.y); ++l)
+    {
+        vec4 lc = F(h + 8 + 2 * l);
+        if (floatBitsToUint(lc.w) == 2u)
+            C.xyz += lc.xyz;
+        else
+            C.xyz += lc.xyz * max(dot(n, F(h + 9 + 2 * l).xyz), 0.0);
+    }
+    vec4 col = min(C, vec4(255.0)) * F(h + 6);
+    vec4 r28 = F(h), r29 = F(h + 1), r30 = F(h + 2), r31 = F(h + 3), r2 = F(h + 4), c14 = F(h + 5);
+    float cx = ((r31.x + r28.x * p.x) + r29.x * p.y) + r30.x * p.z;
+    float cy = ((r31.y + r28.y * p.x) + r29.y * p.y) + r30.y * p.z;
+    float cz = r31.z + r30.z * p.z;
+    float cw = ((r31.w + r28.w * p.x) + r29.w * p.y) + r30.w * p.z;
+    float q;
+    int fog = 0;
+    float zIn;
+    if (misc.x == 548u)
+    {
+        float k = c14.z;
+        float kw = cw * k;
+        q = k / kw;
+        float offW = c14.w * k;
+        fog = ftoi4(min(max(kw, offW), 255.0 + offW) - offW);
+        zIn = cz * q + r2.z;
+    }
+    else if (misc.x == 698u)
+    {
+        q = 1.0 / cw;
+        fog = ftoi4(max(min((0.0 - c14.w * c14.z) + cw * c14.z, 255.0), r2.w));
+        zIn = r2.z + r31.z * q;
+    }
+    else
+    {
+        q = 1.0 / cw;
+        zIn = cz * q + r2.z;
+    }
+    // X and Y in 12.4 as the packet has them; 698 unwrapped (the GPU clips what the program would have).
+    float fx = float(ftoi4(cx * q + r2.x)), fy = float(ftoi4(cy * q + r2.y));
+    if (misc.x != 698u)
+    {
+        fx = float(uint(int(fx)) & 0xFFFFu);
+        fy = float(uint(int(fy)) & 0xFFFFu);
+    }
+    // XYZF2's Z: 24 integer bits, or with ZSTEP 16 (gsKeepZFraction) the 28 bits with their fraction.
+    uint iz = uint(ftoi4(zIn));
+    float z = ZSTEP > 1.0 ? float(iz & 0x0FFFFFFFu) / 16.0 : float((iz >> 4) & 0xFFFFFFu);
+    oPos = vec3(fx / 16.0 - float(misc.w & 0xFFFFu) + 0.5, fy / 16.0 - float(misc.w >> 16) + 0.5, z);
+    uvec4 ci = uvec4(ivec4(col)) & 0xFFu;
+    oCol = ci.x | (ci.y << 8) | (ci.z << 16) | (ci.w << 24);
+    oSTQ = vec3(UV.x * q, UV.y * q, q == 0.0 ? 1.0 : q);
+    oFog = (uint(fog) >> 4) & 0xFFu;
+    gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
+}
+)";
+    const char *kSkinFragmentShader = R"(#version 300 es
+precision mediump float;
+out vec4 oColor;
+void main() { oColor = vec4(0.0); }
 )";
 
     // uI[0] = (texW, texH, linear, spriteFstRound)   uI[1] = (wrapU, wrapV, tme, fst)
@@ -3593,6 +3899,15 @@ struct GSGpuBackend::Replayer
     size_t vboUsed = 0u;    // bytes
     uint32_t vboBase = 0u; // first vertex of the commands being replayed
     const std::vector<GpuVertex> *replayVerts = nullptr; // the vertices of the commands being replayed
+    // Skinning pass (skinPass, kSkinVertexShader): its program, input textures (2048 texels wide) and output buffer.
+    GLuint skinProgram = 0u, skinVao = 0u, skinEmptyVao = 0u, skinVbo = 0u, skinDataTex = 0u, skinSlotTex = 0u;
+    GLuint skinFbo = 0u, skinFboTex = 0u; // draws need a complete framebuffer even with rasterizing off
+    uint32_t skinDataRows = 0u, skinSlotRows = 0u;
+    size_t skinVboBytes = 0u;
+    bool skinFailed = false;
+    bool skinActive = false; // this replay has skinned draws: draw() binds the VAO per command
+    uint64_t skinPasses = 0u;
+    double skinTime[5] = {}; // ns: data upload, slot upload, buffer, draw; vertices
     // Compositor (see kCompositeMain): its data textures, grown as needed, and a position-only quad buffer.
     GLuint compTiles = 0u, compList = 0u, compSprites = 0u; // storage buffers
     std::vector<int32_t> compTileData, compTileFill;
@@ -3631,7 +3946,17 @@ struct GSGpuBackend::Replayer
         glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLint>(c.x * kScale), static_cast<GLint>(c.y * kScale),
                             static_cast<GLsizei>(c.w * kScale), static_cast<GLsizei>(c.h * kScale));
 #if defined(__EMSCRIPTEN__)
-        postFrameToPage(fboFor(c.surface, -1), c.x * kScale, c.y * kScale, c.w * kScale, c.h * kScale);
+        if (g_webDirect.load(std::memory_order_relaxed))
+        {
+            slotFrame[c.id & 1u] = ++framesSnapped;
+            if (!showPending)
+            {
+                showPending = true;
+                ps2x_gs_request_show();
+            }
+        }
+        else
+            postFrameToPage(fboFor(c.surface, -1), c.x * kScale, c.y * kScale, c.w * kScale, c.h * kScale);
 #endif
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         ++slot.serial;
@@ -3659,7 +3984,7 @@ struct GSGpuBackend::Replayer
                           0, static_cast<GLint>(h), static_cast<GLint>(w), 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
         // At most two frames on their way to the page: each holds a GPU-side picture until the page's main thread
         // shows it, and when that thread falls behind (a saturated CPU) the queue grew without limit and took the
-        // whole machine's memory. The page decrements the counter when it takes a frame (index.html ps2xFrame).
+        // whole machine's memory. The page decrements the counter when it shows a frame (index.html showQueuedFrame).
         static int32_t s_inFlight = 0;
         const int sent = EM_ASM_INT({
             var i = $0 >> 2;
@@ -3673,6 +3998,53 @@ struct GSGpuBackend::Replayer
             ++m_framesDropped;
     }
     uint64_t m_framesDropped = 0u; // frames not posted because the page had not taken the earlier ones
+
+    // Direct display: snapshots are numbered as they land in the two present slots, and each display refresh
+    // (requestAnimationFrame on this thread) draws the oldest one not yet shown that is still in its slot, so a frame
+    // that lands just after a refresh is shown at the next instead of being replaced unseen.
+    uint64_t framesSnapped = 0u, framesShown = 0u;
+    std::array<uint64_t, 2> slotFrame{};
+    std::array<GLuint, 2> slotFbo{};
+    bool showPending = false;
+    void showOnScreen()
+    {
+        showPending = false;
+        if (framesShown >= framesSnapped)
+            return;
+        uint64_t next = std::max<uint64_t>(framesShown + 1u, framesSnapped - 1u);
+        uint32_t slot = slotFrame[0] == next ? 0u : 1u;
+        if (slotFrame[slot] != next)
+        {
+            next = framesSnapped;
+            slot = slotFrame[0] == next ? 0u : 1u;
+        }
+        const PresentSlot &ps = presentSlots[slot];
+        if (ps.tex && ps.w != 0u && ps.h != 0u)
+        {
+            if (!slotFbo[slot])
+                glGenFramebuffers(1, &slotFbo[slot]);
+            const uint32_t w = ps.w * kScale, h = ps.h * kScale;
+            EM_ASM({
+                var c = GL.currentContext.GLctx.canvas;
+                if (c.width != $0 || c.height != $1) { c.width = $0; c.height = $1; }
+            }, w, h);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, slotFbo[slot]);
+            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ps.tex, 0);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+            glDisable(GL_SCISSOR_TEST);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glBlitFramebuffer(0, 0, static_cast<GLint>(w), static_cast<GLint>(h), 0, static_cast<GLint>(h),
+                              static_cast<GLint>(w), 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            ps2x::perf::webFramesShown.fetch_add(1u, std::memory_order_relaxed);
+        }
+        framesShown = next;
+        if (framesShown < framesSnapped)
+        {
+            showPending = true;
+            ps2x_gs_request_show();
+        }
+    }
 #endif
 
     // The shader with a draw's mode fields as constants. One program that branches on uniforms costs
@@ -4021,6 +4393,10 @@ struct GSGpuBackend::Replayer
         setNearest();
         initialized = true;
         std::fprintf(stderr, "[gs:gpu] GL replay ready (%s)\n", reinterpret_cast<const char *>(glGetString(GL_RENDERER)));
+        // The skinning program up front: compiled at its first battle, the browser's GPU process spent seconds on it
+        // while the page went on showing an old picture.
+        if (const char *e = std::getenv("PS2X_GPU_SKIN_SHADER"); e && *e == '1')
+            initSkin();
         return true;
     }
 
@@ -4341,7 +4717,7 @@ void main()
         const DrawState &ds = c.draw;
         // Bilinear only: with nearest sampling, rounding of the texture coordinate (interpolated here, not by the
         // rasterizer) could pick a neighbouring texel.
-        if (!enabled || !useVariants || !replayVerts || !hwFilter || !ds.sprite || ds.depthWrite || ds.afail != 0 ||
+        if (!enabled || !useVariants || !replayVerts || c.skin || !hwFilter || !ds.sprite || ds.depthWrite || ds.afail != 0 ||
             ds.topology != 0 || c.count % 6u != 0u || c.count / 6u < 32u)
             return false;
         if ((ds.texId & kTexFromSurface) != 0u && (ds.texId & ~kTexFromSurface) == static_cast<uint32_t>(ds.surface))
@@ -4509,7 +4885,7 @@ void main()
 
     bool lowResEligible(const Command &c) const
     {
-        if (!g_lowResFog || kScale < 2 || lowBroken || !replayVerts)
+        if (!g_lowResFog || kScale < 2 || lowBroken || !replayVerts || c.skin)
             return false;
         const DrawState &ds = c.draw;
         if (ds.accurate || !ds.blend || ds.depthWrite || ds.topology != 0 || ds.afail != 0 ||
@@ -4663,6 +5039,9 @@ void main()
     void draw(const Command &c)
     {
         const DrawState &ds = c.draw;
+        if (skinActive)
+            glBindVertexArray(c.skin ? skinVao : vao);
+        const GLint base = static_cast<GLint>(c.skin ? c.first : vboBase + c.first);
         const Surface &surf = surfaces[static_cast<size_t>(ds.surface)];
         glBindFramebuffer(GL_FRAMEBUFFER, fboFor(ds.surface, ds.depth));
         glViewport(0, 0, static_cast<GLsizei>(surf.w * kScale), static_cast<GLsizei>(surf.h * kScale));
@@ -4808,7 +5187,7 @@ void main()
                 glEnable(GL_SCISSOR_TEST);
                 glScissor(ds.scissor[0], ds.scissor[1], ds.scissor[2] - ds.scissor[0] + 1, ds.scissor[3] - ds.scissor[1] + 1);
                 setMask(ds.colorMask);
-                glDrawArrays(mode, static_cast<GLint>(vboBase + c.first), static_cast<GLsizei>(c.count));
+                glDrawArrays(mode, base, static_cast<GLsizei>(c.count));
             }
             lowResComposite(ds, surf);
             return;
@@ -4821,7 +5200,7 @@ void main()
         glUniform4fv(uniF, 3, &ds.uf[0][0]);
         setMask(ds.colorMask);
         glDepthMask(ds.depthWrite ? GL_TRUE : GL_FALSE);
-        glDrawArrays(mode, static_cast<GLint>(vboBase + c.first), static_cast<GLsizei>(c.count));
+        glDrawArrays(mode, base, static_cast<GLsizei>(c.count));
 
         // Pass 1: TEST.AFAIL for pixels that fail it.
         if (ds.afail != 0)
@@ -4847,7 +5226,7 @@ void main()
             }
             setMask(mask);
             glDepthMask(zwrite ? GL_TRUE : GL_FALSE);
-            glDrawArrays(mode, static_cast<GLint>(vboBase + c.first), static_cast<GLsizei>(c.count));
+            glDrawArrays(mode, base, static_cast<GLsizei>(c.count));
         }
     }
 
@@ -4911,7 +5290,7 @@ void main()
         {
             k.px += static_cast<uint64_t>(std::max(0, c.box[2] - c.box[0] + 1)) * std::max(0, c.box[3] - c.box[1] + 1);
             k.verts += c.count;
-            if (c.type == Command::Type::Draw && c.draw.topology == 0)
+            if (c.type == Command::Type::Draw && c.draw.topology == 0 && !c.skin)
                 for (uint32_t i = 0; i + 2 < c.count && c.first + i + 2 < verts.size(); i += 3)
                 {
                     const GpuVertex &a = verts[c.first + i], &b = verts[c.first + i + 1], &d = verts[c.first + i + 2];
@@ -4941,10 +5320,205 @@ void main()
         }
     }
 
-    void replay(std::vector<Command> &cmds, const std::vector<GpuVertex> &verts)
+    bool initSkin()
+    {
+        if (skinProgram || skinFailed)
+            return skinProgram != 0u;
+        skinFailed = true;
+        const GLuint vs = compile(GL_VERTEX_SHADER, kSkinVertexShader);
+        const GLuint fs = compile(GL_FRAGMENT_SHADER, kSkinFragmentShader);
+        if (!vs || !fs)
+            return false;
+        const GLuint prog = glCreateProgram();
+        glAttachShader(prog, vs);
+        glAttachShader(prog, fs);
+        const char *varyings[] = {"oPos", "oCol", "oSTQ", "oFog"};
+        glTransformFeedbackVaryings(prog, 4, varyings, GL_INTERLEAVED_ATTRIBS);
+        glLinkProgram(prog);
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+        GLint ok = GL_FALSE;
+        glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+        if (ok != GL_TRUE)
+        {
+            char log[2048] = {};
+            glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
+            std::fprintf(stderr, "[gs:gpu] skinning program link failed: %s\n", log);
+            glDeleteProgram(prog);
+            return false;
+        }
+        skinProgram = prog;
+        glUseProgram(prog);
+        glUniform1i(glGetUniformLocation(prog, "uSkinData"), 6);
+        glUniform1i(glGetUniformLocation(prog, "uSkinSlots"), 7);
+        glUseProgram(0);
+        glGenBuffers(1, &skinVbo);
+        glGenVertexArrays(1, &skinEmptyVao);
+        glGenVertexArrays(1, &skinVao);
+        glBindVertexArray(skinVao);
+        glBindBuffer(GL_ARRAY_BUFFER, skinVbo);
+        const GLsizei stride = sizeof(GpuVertex);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void *>(offsetof(GpuVertex, x)));
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_FALSE, stride, reinterpret_cast<void *>(offsetof(GpuVertex, r)));
+        glEnableVertexAttribArray(2);
+        glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void *>(offsetof(GpuVertex, s)));
+        glEnableVertexAttribArray(3);
+        glVertexAttribPointer(3, 1, GL_UNSIGNED_BYTE, GL_FALSE, stride, reinterpret_cast<void *>(offsetof(GpuVertex, fog)));
+        glBindVertexArray(0);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glGenTextures(1, &skinDataTex);
+        glGenTextures(1, &skinSlotTex);
+        const uint32_t black = 0u;
+        glGenTextures(1, &skinFboTex);
+        glBindTexture(GL_TEXTURE_2D, skinFboTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &black);
+        setNearest();
+        glGenFramebuffers(1, &skinFbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, skinFbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, skinFboTex, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0u);
+        skinFailed = false;
+        std::fprintf(stderr, "[gs:gpu] skinning pass ready (transform feedback)\n");
+        return true;
+    }
+
+    // Uploads `words` (4 per texel for RGBA32UI, 2 for RG32UI) into a 2048-wide integer texture on unit `unit`,
+    // padding `words` to whole rows.
+    static void uploadRows(GLuint tex, uint32_t &rows, GLenum unit, bool rg, ps2x::skin::Words &words)
+    {
+        const uint32_t per = rg ? 2u : 4u;
+        const uint32_t need = static_cast<uint32_t>((words.size() / per + 2047u) / 2048u);
+        words.resize(static_cast<size_t>(need) * 2048u * per, 0u);
+        glActiveTexture(unit);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        const GLenum internal = rg ? GL_RG32UI : GL_RGBA32UI, format = rg ? GL_RG_INTEGER : GL_RGBA_INTEGER;
+        if (need > rows)
+        {
+            rows = std::max(need, rows + rows / 2u);
+            glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(internal), 2048, static_cast<GLsizei>(rows), 0, format,
+                         GL_UNSIGNED_INT, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        }
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2048, static_cast<GLsizei>(need), format, GL_UNSIGNED_INT, words.data());
+    }
+
+    // Runs the skinning shader over every slot: skinVbo then holds the skinned draws' vertices (Command::skin).
+    bool skinPass(ps2x::skin::Words &data, ps2x::skin::Words &slots)
+    {
+        if (!initSkin())
+            return false;
+        if (skinExpect)
+            while (glGetError() != GL_NO_ERROR)
+            {
+            }
+        const uint32_t n = static_cast<uint32_t>(slots.size() / 2u);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        const uint64_t t0 = nowNs();
+        uploadRows(skinDataTex, skinDataRows, GL_TEXTURE6, false, data);
+        const uint64_t t1 = nowNs();
+        uploadRows(skinSlotTex, skinSlotRows, GL_TEXTURE7, true, slots);
+        const uint64_t t2 = nowNs();
+        glActiveTexture(GL_TEXTURE0);
+        const size_t bytes = static_cast<size_t>(n) * sizeof(GpuVertex);
+        glBindVertexArray(skinEmptyVao);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, skinVbo);
+        // New storage every pass (the streaming path browsers handle best), as large as the biggest pass so far.
+        skinVboBytes = std::max(skinVboBytes, bytes);
+        glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, static_cast<GLsizeiptr>(skinVboBytes), nullptr, GL_STREAM_COPY);
+        glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, skinVbo);
+        glUseProgram(skinProgram);
+        currentProgram = skinProgram;
+        glBindFramebuffer(GL_FRAMEBUFFER, skinFbo);
+        const uint64_t t3 = nowNs();
+        glEnable(GL_RASTERIZER_DISCARD);
+        glBeginTransformFeedback(GL_POINTS);
+        glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(n));
+        glEndTransformFeedback();
+        glDisable(GL_RASTERIZER_DISCARD);
+        glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0u);
+        glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, 0u);
+        const uint64_t t4 = nowNs();
+        skinTime[0] += t1 - t0, skinTime[1] += t2 - t1, skinTime[2] += t3 - t2, skinTime[3] += t4 - t3;
+        skinTime[4] += n;
+        if (++skinPasses % 600u == 0u)
+        {
+            std::fprintf(stderr, "[gpuskin] pass: %llu passes, %.1f vertices each; ms per pass: data %.3f slots %.3f buffer %.3f draw %.3f\n",
+                         (unsigned long long)skinPasses, skinTime[4] / 600.0, skinTime[0] / 6.0e8, skinTime[1] / 6.0e8,
+                         skinTime[2] / 6.0e8, skinTime[3] / 6.0e8);
+            std::fill(std::begin(skinTime), std::end(skinTime), 0.0);
+        }
+        if (skinExpect)
+        {
+            static int shown = 0;
+            const GLenum e = glGetError();
+            if (e != GL_NO_ERROR && shown++ < 5)
+                std::fprintf(stderr, "[gpuskin] GL error 0x%x after the skinning pass (%u vertices)\n", e, n);
+        }
+        return true;
+    }
+
+    const std::vector<GpuVertex> *skinExpect = nullptr;
+    void compareSkin(const std::vector<GpuVertex> &want)
+    {
+#if !defined(__EMSCRIPTEN__)
+        std::vector<GpuVertex> got(want.size());
+        glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, skinVbo);
+        void *p = glMapBufferRange(GL_TRANSFORM_FEEDBACK_BUFFER, 0, static_cast<GLsizeiptr>(got.size() * sizeof(GpuVertex)), GL_MAP_READ_BIT);
+        if (p)
+        {
+            std::memcpy(got.data(), p, got.size() * sizeof(GpuVertex));
+            glUnmapBuffer(GL_TRANSFORM_FEEDBACK_BUFFER);
+        }
+        glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, 0u);
+        static uint64_t n = 0u, bad = 0u;
+        static int shown = 0;
+        float worst[4] = {0, 0, 0, 0}; // xy, z, rgba, stq (relative)
+        for (size_t i = 0; i < want.size(); ++i)
+        {
+            const GpuVertex &a = want[i], &b = got[i];
+            const float dxy = std::max(std::fabs(a.x - b.x), std::fabs(a.y - b.y));
+            const float dz = std::fabs(a.z - b.z);
+            const float dc = static_cast<float>(std::max({std::abs(a.r - b.r), std::abs(a.g - b.g), std::abs(a.b - b.b), std::abs(a.a - b.a), std::abs(a.fog - b.fog)}));
+            const float ds = std::max({std::fabs(a.s - b.s), std::fabs(a.t - b.t), std::fabs(a.q - b.q)}) / std::max(1e-6f, std::fabs(a.q));
+            worst[0] = std::max(worst[0], dxy), worst[1] = std::max(worst[1], dz), worst[2] = std::max(worst[2], dc), worst[3] = std::max(worst[3], ds);
+            ++n;
+            if (dxy > 0.25f || dc > 2.0f || ds > 1e-3f)
+            {
+                ++bad;
+                if (shown++ < 12)
+                    std::fprintf(stderr, "[gpuskin] slot %zu: cpu xyz %.3f %.3f %.1f rgba %u %u %u %u f %u stq %g %g %g | gpu xyz %.3f %.3f %.1f rgba %u %u %u %u f %u stq %g %g %g\n", i,
+                                 a.x, a.y, a.z, a.r, a.g, a.b, a.a, a.fog, a.s, a.t, a.q, b.x, b.y, b.z, b.r, b.g, b.b, b.a, b.fog, b.s, b.t, b.q);
+            }
+        }
+        static uint64_t lastPrint = 0u;
+        if (n - lastPrint > 2000000u)
+        {
+            lastPrint = n;
+            std::fprintf(stderr, "[gpuskin] shader check: %llu vertices, %llu off; this pass worst xy %.3f px z %.1f rgba %.0f stq %.2e\n",
+                         (unsigned long long)n, (unsigned long long)bad, worst[0], worst[1], worst[2], worst[3]);
+        }
+#else
+        (void)want;
+#endif
+    }
+
+    void replay(std::vector<Command> &cmds, const std::vector<GpuVertex> &verts, ps2x::skin::Words &skinData,
+                ps2x::skin::Words &skinSlots)
     {
         if (!init())
             return;
+        const size_t skinVertices = skinSlots.size() / 2u; // skinPass pads the slots to whole texture rows
+        skinActive = !skinSlots.empty() && skinPass(skinData, skinSlots);
+        if (skinActive && skinExpect && skinExpect->size() == skinVertices)
+            compareSkin(*skinExpect);
+        if (!skinSlots.empty() && !skinActive) // no pass: the skinned draws have no vertices
+            for (Command &c : cmds)
+                if (c.skin)
+                    c.count = 0u;
         replayVerts = &verts;
         glBindSampler(0, 0u);
         currentSampler = 0u;
@@ -5168,14 +5742,84 @@ class GsCommandThread
 public:
     explicit GsCommandThread(GSGpuBackend &backend) : m_backend(backend), m_ring(new uint8_t[kRing])
     {
+#if defined(__EMSCRIPTEN__)
+        // Direct display (PS2X_WEB_DIRECT=1): the thread is created owning the page's #screen canvas (moved there by
+        // Emscripten's pthread_create on the browser's main thread) and draws each frame into it at the display's
+        // refresh. On by default in the web build (ps2_settings.cpp switches(), since 2026-12-08): it measured the same
+        // fps and browser CPU as posting bitmaps (docs/web-renderer-plan.md, section C), and posting a bitmap per
+        // frame grew the browser's GPU process by ~8 KB a frame until a long session crashed it.
+        // Otherwise: its own canvas, frames posted to the page as bitmaps (the fallback without support).
+        const char *v = std::getenv("PS2X_WEB_DIRECT");
+        if (v && std::strcmp(v, "1") == 0 && ps2x_gs_direct_supported())
+        {
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setstacksize(&attr, 8u << 20u);
+            emscripten_pthread_attr_settransferredcanvases(&attr, "#screen");
+            m_direct = true;
+            m_hasPthread = pthread_create(&m_pthread, &attr, [](void *self) -> void *
+                                          { static_cast<GsCommandThread *>(self)->run(); return nullptr; }, this) == 0;
+            pthread_attr_destroy(&attr);
+            if (!m_hasPthread)
+            {
+                m_direct = false;
+                std::fprintf(stderr, "[gs:gpu] web: could not give #screen to the GS thread; frames go to the page as bitmaps\n");
+            }
+        }
+        if (m_hasPthread)
+            return;
+#endif
         m_thread = std::thread([this] { run(); });
     }
     ~GsCommandThread()
     {
         m_quit.store(true);
         wake();
+#if defined(__EMSCRIPTEN__)
+        if (m_hasPthread)
+        {
+            pthread_join(m_pthread, nullptr);
+            return;
+        }
+#endif
         m_thread.join();
     }
+#if defined(__EMSCRIPTEN__)
+    bool direct() const { return m_direct; }
+    // Direct display: one task of the GS worker. Runs ring records for up to ~4 ms, then gives the browser its turn
+    // (it shows what ps2x_gs_show drew); when the ring is empty, sleeps until a producer writes or 0.5 ms pass.
+    void tick()
+    {
+        if (m_quit.load())
+            pthread_exit(nullptr);
+        if (m_idleSince != 0u)
+        {
+            ps2x::perf::gsIdleNs.fetch_add(nowNs() - m_idleSince, std::memory_order_relaxed);
+            m_idleSince = 0u;
+            m_sleeping.store(false);
+        }
+        const uint64_t t0 = nowNs();
+        for (uint32_t n = 1u; runOne(); ++n)
+        {
+            if ((n & 31u) == 0u && nowNs() - t0 > 4'000'000u)
+            {
+                ps2x_gs_post_tick(this);
+                return;
+            }
+        }
+        idle();
+        m_sleeping.store(true);
+        const uint64_t r = m_consumed.load(std::memory_order_relaxed);
+        if (r != m_written.load() || m_quit.load())
+        {
+            m_sleeping.store(false);
+            ps2x_gs_post_tick(this);
+            return;
+        }
+        m_idleSince = nowNs();
+        ps2x_gs_wait_tick(this, writtenWord(), static_cast<int>(static_cast<uint32_t>(r)), 0.5);
+    }
+#endif
     // The id is kept: on Windows, std::thread::get_id() asks the OS each time (GetThreadId), and under Wine every
     // such call is a round trip to wineserver. here() runs on every GS call.
     bool here() const { return std::this_thread::get_id() == m_id.load(std::memory_order_relaxed); }
@@ -5234,6 +5878,27 @@ public:
         if ((before >> 9) != (m_draws >> 9))
             wake();
     }
+    // A skinPersp record (gs_skin.h): decoded on the thread into the PACKED loop it stands for.
+    void submitSkinned(const GSDrawState &state, const GSPackedState &start, const uint8_t *record, uint32_t bytes, uint32_t nloop)
+    {
+        std::lock_guard<std::mutex> lock(m_producer);
+        if (!m_haveState || std::memcmp(&m_state, &state, sizeof(m_state)) != 0)
+        {
+            std::memcpy(static_cast<void *>(&m_state), &state, sizeof(m_state));
+            m_haveState = true;
+            put(Type::State, &m_state, sizeof(m_state), nullptr, 0u);
+        }
+        PackedHeader ph;
+        std::memcpy(static_cast<void *>(&ph.start), &start, sizeof(start));
+        ph.regs[0] = 2u, ph.regs[1] = 1u, ph.regs[2] = 4u;
+        ph.nreg = 3u;
+        ph.nloop = nloop;
+        put(Type::Skinned, &ph, sizeof(ph), record, bytes);
+        const uint32_t before = m_draws;
+        m_draws += nloop;
+        if ((before >> 9) != (m_draws >> 9))
+            wake();
+    }
     void loadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) { post(Type::LoadClut, &tex0, sizeof(tex0), &texclut, sizeof(texclut)); }
     void beginTransfer(const GSTransferCommand &c) { post(Type::BeginTransfer, &c, sizeof(c)); }
     void upload(const uint8_t *data, uint32_t bytes)
@@ -5250,8 +5915,10 @@ public:
     void finish() { post(Type::Finish, nullptr, 0u); }
     void latch(const GSPresentationRequest &request)
     {
-        // At most one whole frame waits in the queue.
-        if (m_consumed.load(std::memory_order_acquire) < m_latchSeq)
+        // At most one whole frame waits in the queue. Not on the VU1 thread (latches posted at the vertical blank's
+        // place in its queue, ps2x::vblatch): waiting there held up the game's next frame (speed dips to ~90%); the
+        // ring's size bounds it, and Present() shows the newest latch the worker ran.
+        if (!ps2x::vu1thread::onWorker() && m_consumed.load(std::memory_order_acquire) < m_latchSeq)
         {
             const auto t0 = std::chrono::steady_clock::now();
             waitFor(m_latchSeq);
@@ -5281,7 +5948,7 @@ public:
 
 private:
     struct PackedHeader { GSPackedState start; uint8_t regs[16]; uint32_t nreg; uint32_t nloop; };
-    enum class Type : uint32_t { Skip, State, Draw, Triangles, Packed, LoadClut, BeginTransfer, Upload, TextureFlush, Finish, Latch, Call };
+    enum class Type : uint32_t { Skip, State, Draw, Triangles, Packed, Skinned, LoadClut, BeginTransfer, Upload, TextureFlush, Finish, Latch, Call };
     struct Header { uint32_t bytes; Type type; uint32_t payload; uint32_t pad; };
     static constexpr uint64_t kRing = 8u << 20u;
 
@@ -5334,6 +6001,13 @@ private:
     {
         if (!m_sleeping.load())
             return;
+#if defined(__EMSCRIPTEN__)
+        if (m_direct)
+        {
+            emscripten_futex_wake(writtenWord(), INT_MAX); // resolves the tick's Atomics.waitAsync
+            return;
+        }
+#endif
         { std::lock_guard<std::mutex> lock(m_sleepMutex); }
         m_sleepCv.notify_one();
     }
@@ -5355,112 +6029,224 @@ private:
 #if defined(__linux__)
         ps2x::startThreadProfiler("gs"); // PS2X_PROFILE=1 PS2X_PROFILE_THREAD=gs
 #endif
-        GSPrimitiveBatch batch{};
+#if defined(__EMSCRIPTEN__)
+        if (m_direct)
+        {
+            // Direct display: the thread returns to the browser between batches (tick()), which shows what it drew on
+            // the page's canvas. Nothing here may need the stack after this.
+            g_webDirect.store(EM_ASM_INT({ return GL.offscreenCanvases["screen"] ? 1 : 0; }) != 0);
+            std::fprintf(stderr, "[gs:gpu] web: GS thread on the event loop, %s\n",
+                         g_webDirect.load() ? "drawing frames straight into #screen" : "no #screen here: frames posted as bitmaps");
+            ps2x_gs_post_tick(this);
+            emscripten_exit_with_live_runtime();
+        }
+#endif
         while (!m_quit.load(std::memory_order_relaxed))
         {
-            uint64_t r = m_consumed.load(std::memory_order_relaxed);
-            if (r == m_written.load(std::memory_order_acquire))
-            {
-                if (m_waiters.load() != 0)
-                    notifyDone();
-                m_backend.serviceIdle(); // presents and write-backs the host thread asked for
-                std::unique_lock<std::mutex> lock(m_sleepMutex);
-                m_sleeping.store(true);
-                if (r == m_written.load() && !m_quit.load())
-                {
-                    const auto t0 = std::chrono::steady_clock::now();
-                    m_sleepCv.wait_for(lock, std::chrono::microseconds(500));
-                    ps2x::perf::gsIdleNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
-                                                   std::memory_order_relaxed);
-                }
-                m_sleeping.store(false);
+            if (runOne())
                 continue;
-            }
-            const uint8_t *p = m_ring.get() + r % kRing;
-            Header h;
-            std::memcpy(&h, p, sizeof(h));
-            const uint8_t *d = p + sizeof(h);
-            switch (h.type)
+            idle();
+            const uint64_t r = m_consumed.load(std::memory_order_relaxed);
+            std::unique_lock<std::mutex> lock(m_sleepMutex);
+            m_sleeping.store(true);
+            if (r == m_written.load() && !m_quit.load())
             {
-            case Type::Skip:
-                break;
-            case Type::State:
-                std::memcpy(static_cast<void *>(&batch.state), d, sizeof(batch.state));
-                break;
-            case Type::Draw:
-                batch.vertexCount = static_cast<uint8_t>(h.payload / sizeof(GSVertex));
-                std::memcpy(static_cast<void *>(batch.vertices.data()), d, h.payload);
-                m_backend.Submit(batch);
-                break;
-            case Type::Triangles:
-                m_backend.SubmitRun(batch, d, static_cast<uint32_t>(h.payload / (3u * sizeof(GSVertex))));
-                break;
-            case Type::Packed:
-            {
-                PackedHeader ph;
-                std::memcpy(static_cast<void *>(&ph), d, sizeof(ph));
-                if (!m_packedRun)
-                    m_packedRun.reset(new GSVertex[kPackedRun * 3u]);
-                GSVertex *run = m_packedRun.get();
-                uint32_t n = 0u;
-                gsDecodePacked(ph.start, d + sizeof(ph), ph.regs, ph.nreg, ph.nloop, [&](const GSVertex *tri)
-                {
-                    std::memcpy(static_cast<void *>(run + n * 3u), tri, 3u * sizeof(GSVertex));
-                    if (++n == kPackedRun)
-                    {
-                        m_backend.SubmitRun(batch, reinterpret_cast<const uint8_t *>(run), n);
-                        n = 0u;
-                    }
-                });
-                if (n != 0u)
-                    m_backend.SubmitRun(batch, reinterpret_cast<const uint8_t *>(run), n);
-                break;
+                const auto t0 = std::chrono::steady_clock::now();
+                m_sleepCv.wait_for(lock, std::chrono::microseconds(500));
+                ps2x::perf::gsIdleNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
+                                               std::memory_order_relaxed);
             }
-            case Type::LoadClut:
-            {
-                GSTex0Reg tex0;
-                GSTexClutReg texclut;
-                std::memcpy(static_cast<void *>(&tex0), d, sizeof(tex0));
-                std::memcpy(static_cast<void *>(&texclut), d + sizeof(tex0), sizeof(texclut));
-                m_backend.LoadClut(tex0, texclut);
-                break;
-            }
-            case Type::BeginTransfer:
-            {
-                GSTransferCommand c;
-                std::memcpy(static_cast<void *>(&c), d, sizeof(c));
-                m_backend.BeginTransfer(c);
-                break;
-            }
-            case Type::Upload:
-                m_backend.UploadImage(d, h.payload);
-                break;
-            case Type::TextureFlush:
-                m_backend.TextureFlush();
-                break;
-            case Type::Finish:
-                m_backend.Sync(GSSyncReason::Finish);
-                break;
-            case Type::Latch:
-            {
-                GSPresentationRequest request;
-                std::memcpy(static_cast<void *>(&request), d, sizeof(request));
-                m_backend.latchPoint(request);
-                break;
-            }
-            case Type::Call:
-            {
-                std::function<void()> *fn;
-                std::memcpy(&fn, d, sizeof(fn));
-                (*fn)();
-                break;
-            }
-            }
-            m_consumed.store(r + h.bytes);
-            if (m_waiters.load() != 0 &&
-                (h.type == Type::Call || h.type == Type::Latch || ((r ^ (r + h.bytes)) >> 20u) != 0u))
-                notifyDone(); // a call or latch done, or another 1 MB free for a producer waiting on a full ring
+            m_sleeping.store(false);
         }
+    }
+    void idle()
+    {
+        if (m_waiters.load() != 0)
+            notifyDone();
+        m_backend.serviceIdle(); // presents and write-backs the host thread asked for
+    }
+    // Runs the next ring record; false when the ring is empty.
+    bool runOne()
+    {
+        const uint64_t r = m_consumed.load(std::memory_order_relaxed);
+        if (r == m_written.load(std::memory_order_acquire))
+            return false;
+        const uint8_t *p = m_ring.get() + r % kRing;
+        Header h;
+        std::memcpy(&h, p, sizeof(h));
+        const uint8_t *d = p + sizeof(h);
+        switch (h.type)
+        {
+        case Type::Skip:
+            break;
+        case Type::State:
+            std::memcpy(static_cast<void *>(&m_batch.state), d, sizeof(m_batch.state));
+            break;
+        case Type::Draw:
+            m_batch.vertexCount = static_cast<uint8_t>(h.payload / sizeof(GSVertex));
+            std::memcpy(static_cast<void *>(m_batch.vertices.data()), d, h.payload);
+            m_backend.Submit(m_batch);
+            break;
+        case Type::Triangles:
+            m_backend.SubmitRun(m_batch, d, static_cast<uint32_t>(h.payload / (3u * sizeof(GSVertex))));
+            break;
+        case Type::Packed:
+        case Type::Skinned:
+        {
+            PackedHeader ph;
+            std::memcpy(static_cast<void *>(&ph), d, sizeof(ph));
+            if (!m_packedRun)
+                m_packedRun.reset(new GSVertex[kPackedRun * 3u]);
+            GSVertex *run = m_packedRun.get();
+            uint32_t n = 0u;
+            const uint8_t *loops = d + sizeof(ph);
+            uint32_t skipTris = 0u; // triangles already recorded (the shader path's first one)
+            uint32_t triIndex = 0u;
+            const bool unwrapAll = h.type == Type::Skinned && ph.start.count == 0u && ph.start.type == GS_PRIM_TRISTRIP;
+            if (h.type == Type::Skinned)
+                m_skinXyw.clear();
+            if (h.type == Type::Skinned)
+            {
+                if (!m_skinScratch)
+                    m_skinScratch.reset(new uint8_t[16384]());
+                // PS2X_GPU_SKIN_SHADER=1: the first triangle on the CPU (it sets up the draw), the strip on the GPU.
+                static const bool shader = [] { const char *e = std::getenv("PS2X_GPU_SKIN_SHADER"); return e && *e == '1'; }();
+                float sb[4];
+                const ps2x::skin::Bounds vis = shader ? ps2x::skin::screenBounds(loops, h.payload - sizeof(ph), sb)
+                                                      : ps2x::skin::kUnbounded;
+                if (vis == ps2x::skin::kInvisible)
+                {
+                    ++m_skinInvisible; // the program would have drawn nothing
+                    break;
+                }
+                if (shader && vis == ps2x::skin::kUnbounded)
+                    ++m_skinWhy[2];
+                if (vis == ps2x::skin::kBounded && ph.start.count == 0u && ph.start.type == GS_PRIM_TRISTRIP &&
+                    ph.start.keepZ == gsKeepZFraction() && ph.nloop >= 3u)
+                {
+                    uint8_t head[3 * 48];
+                    float headXyw[9];
+                    GSPackedState s0 = ph.start;
+                    GSVertex tri[3];
+                    bool got = false;
+                    const bool unwrap = ps2x::skin::decodeVertices(loops, h.payload - sizeof(ph), m_skinScratch.get(), 3u, head, headXyw);
+                    gsDecodePacked(s0, head, ph.regs, ph.nreg, 3u, [&](const GSVertex *t)
+                                   { std::memcpy(static_cast<void *>(tri), t, sizeof(tri)); got = true; });
+                    if (got && unwrap && !skinUnwrap(tri, headXyw, 0u)) // behind the camera: the CPU path below drops it
+                    {
+                        got = false;
+                        ++m_skinWhy[0];
+                    }
+                    if (got)
+                    {
+                        const int done = m_backend.SubmitSkinRun(m_batch, tri, loops, h.payload - sizeof(ph), ph.nloop - 2u, sb);
+                        if (done == 1)
+                        {
+                            if ((++m_skinShaderRecords & 0xFFFFu) == 0u)
+                                std::fprintf(stderr, "[gpuskin] shader: %llu records drawn by the pass, %llu on the CPU, %llu not drawn (outside the guard band)\n",
+                                             (unsigned long long)m_skinShaderRecords, (unsigned long long)m_skinShaderFallbacks,
+                                             (unsigned long long)m_skinInvisible);
+                            if (m_skinCheck)
+                                checkSkinBounds(loops, h.payload - sizeof(ph), ph);
+                            break;
+                        }
+                        if (done == 2)
+                        {
+                            skipTris = 1u;
+                            ++m_skinWhy[1];
+                        }
+                    }
+                }
+                if (shader)
+                {
+                    ++m_skinShaderFallbacks;
+                    if ((m_skinShaderFallbacks & 0x3FFFu) == 0u)
+                        std::fprintf(stderr, "[gpuskin] shader: %llu records drawn by the pass, %llu on the CPU (unbounded %llu, first triangle behind the camera %llu, refused %llu), %llu not drawn (outside the guard band)\n",
+                                     (unsigned long long)m_skinShaderRecords, (unsigned long long)m_skinShaderFallbacks,
+                                     (unsigned long long)m_skinWhy[2], (unsigned long long)m_skinWhy[0],
+                                     (unsigned long long)m_skinWhy[1], (unsigned long long)m_skinInvisible);
+                }
+#if !defined(__EMSCRIPTEN__)
+                const unsigned int control = _mm_getcsr();
+                _mm_setcsr(control | _MM_ROUND_TOWARD_ZERO | 0x8040u); // the VU's rounding, FTZ | DAZ
+#endif
+                const bool ok = ps2x::skin::decodeRecord(loops, h.payload - sizeof(ph), m_skinScratch.get(), m_skinPacket, &m_skinXyw);
+#if !defined(__EMSCRIPTEN__)
+                _mm_setcsr(control);
+#endif
+                if (!ok || m_skinPacket.size() != static_cast<size_t>(ph.nloop) * 48u)
+                {
+                    std::fprintf(stderr, "[gpuskin] bad record dropped\n");
+                    break;
+                }
+                loops = m_skinPacket.data();
+            }
+            gsDecodePacked(ph.start, loops, ph.regs, ph.nreg, ph.nloop, [&](const GSVertex *tri)
+            {
+                const uint32_t t = triIndex++;
+                if (skipTris != 0u)
+                {
+                    --skipTris;
+                    return;
+                }
+                std::memcpy(static_cast<void *>(run + n * 3u), tri, 3u * sizeof(GSVertex));
+                if (!m_skinXyw.empty() && unwrapAll && !skinUnwrap(run + n * 3u, m_skinXyw.data(), t))
+                    return; // behind the camera
+                if (++n == kPackedRun)
+                {
+                    m_backend.SubmitRun(m_batch, reinterpret_cast<const uint8_t *>(run), n);
+                    n = 0u;
+                }
+            });
+            if (n != 0u)
+                m_backend.SubmitRun(m_batch, reinterpret_cast<const uint8_t *>(run), n);
+            break;
+        }
+        case Type::LoadClut:
+        {
+            GSTex0Reg tex0;
+            GSTexClutReg texclut;
+            std::memcpy(static_cast<void *>(&tex0), d, sizeof(tex0));
+            std::memcpy(static_cast<void *>(&texclut), d + sizeof(tex0), sizeof(texclut));
+            m_backend.LoadClut(tex0, texclut);
+            break;
+        }
+        case Type::BeginTransfer:
+        {
+            GSTransferCommand c;
+            std::memcpy(static_cast<void *>(&c), d, sizeof(c));
+            m_backend.BeginTransfer(c);
+            break;
+        }
+        case Type::Upload:
+            m_backend.UploadImage(d, h.payload);
+            break;
+        case Type::TextureFlush:
+            m_backend.TextureFlush();
+            break;
+        case Type::Finish:
+            m_backend.Sync(GSSyncReason::Finish);
+            break;
+        case Type::Latch:
+        {
+            GSPresentationRequest request;
+            std::memcpy(static_cast<void *>(&request), d, sizeof(request));
+            m_backend.latchPoint(request);
+            break;
+        }
+        case Type::Call:
+        {
+            std::function<void()> *fn;
+            std::memcpy(&fn, d, sizeof(fn));
+            (*fn)();
+            break;
+        }
+        }
+        m_consumed.store(r + h.bytes);
+        if (m_waiters.load() != 0 &&
+            (h.type == Type::Call || h.type == Type::Latch || ((r ^ (r + h.bytes)) >> 20u) != 0u))
+            notifyDone(); // a call or latch done, or another 1 MB free for a producer waiting on a full ring
+        return true;
     }
     void notifyDone()
     {
@@ -5483,8 +6269,67 @@ private:
     std::thread m_thread;
     static constexpr uint32_t kPackedRun = 512u; // triangles per SubmitRun, as the front end's runs
     std::unique_ptr<GSVertex[]> m_packedRun;     // thread only
+    std::unique_ptr<uint8_t[]> m_skinScratch;    // thread only: VU memory image for gs_skin.h records
+    std::vector<uint8_t> m_skinPacket;           // thread only
+    std::vector<float> m_skinXyw;                // thread only: 698 records' unwrapped positions
+    uint64_t m_skinShaderRecords = 0u, m_skinShaderFallbacks = 0u; // records drawn by the skinning pass, or not
+    uint64_t m_skinWhy[3] = {};
+    uint64_t m_skinInvisible = 0u;
+    const bool m_skinCheck = [] { const char *e = std::getenv("PS2X_GPU_SKIN_CHECK"); return e && *e == '1'; }();
+    uint64_t m_boundsChecked = 0u, m_boundsBad = 0u, m_bounds698 = 0u;
+
+    // PS2X_GPU_SKIN_CHECK=1 with the shader path: every vertex the CPU would draw lies inside screenBounds().
+    void checkSkinBounds(const uint8_t *rec, size_t bytes, const PackedHeader &ph)
+    {
+        float sb[4];
+        if (ps2x::skin::screenBounds(rec, bytes, sb) != ps2x::skin::kBounded)
+            return;
+#if !defined(__EMSCRIPTEN__)
+        const unsigned int control = _mm_getcsr();
+        _mm_setcsr(control | _MM_ROUND_TOWARD_ZERO | 0x8040u);
+#endif
+        const bool ok = ps2x::skin::decodeRecord(rec, bytes, m_skinScratch.get(), m_skinPacket, &m_skinXyw);
+#if !defined(__EMSCRIPTEN__)
+        _mm_setcsr(control);
+#endif
+        if (!ok)
+            return;
+        if (!m_skinXyw.empty())
+            ++m_bounds698;
+        ++m_boundsChecked;
+        float worst = 0.0f;
+        for (uint32_t i = 0; i < ph.nloop; ++i)
+        {
+            int32_t xyzf[4];
+            std::memcpy(xyzf, m_skinPacket.data() + i * 48u + 32u, 16u);
+            float x = static_cast<float>(static_cast<uint16_t>(xyzf[0])) / 16.0f;
+            float y = static_cast<float>(static_cast<uint16_t>(xyzf[1])) / 16.0f;
+            if (!m_skinXyw.empty())
+                x = static_cast<float>(ps2x::skin::ftoi4(m_skinXyw[3u * i])) / 16.0f,
+                y = static_cast<float>(ps2x::skin::ftoi4(m_skinXyw[3u * i + 1u])) / 16.0f;
+            worst = std::max({worst, sb[0] - x, x - sb[2], sb[1] - y, y - sb[3]});
+        }
+        if (worst > 0.5f && m_boundsBad++ < 10u)
+            std::fprintf(stderr, "[gpuskin] vertex %.2f px outside its bounds (%u vertices)\n", worst, ph.nloop);
+        if ((m_boundsChecked & 0xFFFFu) == 0u)
+            std::fprintf(stderr, "[gpuskin] bounds: %llu records checked (%llu of them 698), %llu with a vertex outside; %llu by the shader\n",
+                         (unsigned long long)m_boundsChecked, (unsigned long long)m_bounds698, (unsigned long long)m_boundsBad,
+                         (unsigned long long)m_skinShaderRecords);
+    }
     std::atomic<std::thread::id> m_id{};
+    GSPrimitiveBatch m_batch{}; // thread only
+#if defined(__EMSCRIPTEN__)
+    bool m_direct = false, m_hasPthread = false;
+    pthread_t m_pthread{};
+    uint64_t m_idleSince = 0u; // thread only
+    // The write counter's low half, for Atomics.waitAsync/notify (wasm is little-endian).
+    void *writtenWord() { return reinterpret_cast<void *>(&m_written); }
+#endif
 };
+
+#if defined(__EMSCRIPTEN__)
+extern "C" EMSCRIPTEN_KEEPALIVE void ps2x_gs_tick(void *thread) { static_cast<GsCommandThread *>(thread)->tick(); }
+#endif
 
 struct GSGpuBackend::HostState
 {
@@ -5518,6 +6363,10 @@ struct GSGpuBackend::HostState
     uint32_t knownNext = 0u;
     LatchGeometry latched{};   // snapshot queued by latchPoint() for the Present() that follows
     bool hasLatched = false;
+    // The request of the last latch the worker ran. Present() shows that latch whatever request it was given: with
+    // the latch posted from the VU1 thread (ps2x::vblatch) a newer one can run before the host presents the older.
+    GSPresentationRequest lastLatchRequest{};
+    bool hasLatchRequest = false;
 
     static LatchKey keyOf(const GSPresentationRequest &q)
     {
@@ -5663,6 +6512,22 @@ bool GSGpuBackend::readPresentation(std::vector<uint8_t> &rgba, uint32_t &width,
     return complete;
 }
 
+#if defined(__EMSCRIPTEN__)
+void GSGpuBackend::showOnScreen()
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_host->workerReady)
+        m_gl->showOnScreen();
+}
+
+// requestAnimationFrame on the GS thread (direct display).
+extern "C" EMSCRIPTEN_KEEPALIVE void ps2x_gs_show()
+{
+    if (GSGpuBackend *b = g_active.load())
+        b->showOnScreen();
+}
+#endif
+
 bool GSGpuBackend::onWorker() const
 {
     return m_host->workerReady && std::this_thread::get_id() == m_host->worker;
@@ -5725,8 +6590,12 @@ void GSGpuBackend::flushGpu()
     if (r.cmds.empty())
         return;
     const uint64_t t0 = h.lastFlushNs;
-    m_gl->replay(r.cmds, r.verts);
+    m_gl->skinExpect = r.skinExpect.empty() ? nullptr : &r.skinExpect; // check mode only (glGetError is a round trip on WebGL)
+    m_gl->replay(r.cmds, r.verts, r.skinData, r.skinSlots);
     r.cmds.clear();
+    r.skinData.clear();
+    r.skinSlots.clear();
+    r.skinExpect.clear();
     if (r.pendingFirst != Recorder::kNoPending)
     {
         // A primitive is mid-record: keep its vertices, now starting at 0.
@@ -5758,7 +6627,8 @@ void GSGpuBackend::syncPagesToVram(const PageSet &pages)
     if (r.transferDirty.any())
         r.flushTransfers(m_mem);
     bool replayed = false;
-    std::vector<uint32_t> gl, raw;
+    std::vector<uint32_t> gl;
+    GSWords raw;
     for (int32_t id = 0; id < static_cast<int32_t>(r.surfaces.size()); ++id)
     {
         if (id == r.syncExclude)
@@ -5888,6 +6758,8 @@ void GSGpuBackend::latchPoint(const GSPresentationRequest &request)
     std::lock_guard<std::mutex> lock(m_mutex);
     HostState &h = *m_host;
     h.hasLatched = false;
+    h.lastLatchRequest = request;
+    h.hasLatchRequest = true;
     if (h.workerFailed)
         return;
     const HostState::LatchGeometry *g = h.find(HostState::keyOf(request));
@@ -5949,6 +6821,17 @@ void GSGpuBackend::SubmitTriangles(const GSDrawState &state, const GSVertex *ver
     GSRasterBackend::SubmitTriangles(state, vertices, count);
 }
 
+bool GSGpuBackend::SubmitSkinned(const GSDrawState &state, const GSPackedState &start, const uint8_t *record, uint32_t bytes,
+                                 uint32_t nloop)
+{
+    static const bool enabled = [] { const char *e = std::getenv("PS2X_GS_PACKED"); return !(e && *e == '0'); }();
+    GsCommandThread *q = queue();
+    if (!enabled || !q)
+        return false;
+    q->submitSkinned(state, start, record, bytes, nloop);
+    return true;
+}
+
 bool GSGpuBackend::SubmitPacked(const GSDrawState &state, const GSPackedState &start, const uint8_t *data,
                                 const uint8_t *regs, uint32_t nreg, uint32_t nloop)
 {
@@ -5995,6 +6878,30 @@ void GSGpuBackend::SubmitRun(GSPrimitiveBatch &batch, const uint8_t *vertices, u
             break;
     }
     m_rec->stats.nsRecord += statNs() - t0;
+}
+
+int GSGpuBackend::SubmitSkinRun(GSPrimitiveBatch &batch, const GSVertex *first, const uint8_t *record, uint32_t bytes,
+                                uint32_t tris, const float *bounds)
+{
+    if (!onWorker())
+        return 0;
+    batch.vertexCount = 3u;
+    yieldToHost();
+    const uint64_t tLockWait = statNs();
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_rec->stats.nsLockWait += statNs() - tLockWait;
+    static thread_local uint32_t s_runCount = 0u;
+    const uint32_t before = s_runCount;
+    s_runCount += tris;
+    if ((before >> 6) != (s_runCount >> 6) || !m_host->workerReady || m_host->hostSync.any() ||
+        m_host->presentRequested.load(std::memory_order_relaxed))
+        serviceProducer();
+    const uint64_t t0 = statNs();
+    std::memcpy(static_cast<void *>(batch.vertices.data()), first, 3u * sizeof(GSVertex));
+    m_rec->record(m_mem, batch, false);
+    const bool all = m_rec->recordSkinned(m_mem, batch, record, bytes, tris, bounds);
+    m_rec->stats.nsRecord += statNs() - t0;
+    return all ? 1 : 2;
 }
 
 void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
@@ -6065,13 +6972,15 @@ void GSGpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
         }
         if (load && onWorker())
         {
-            // The CLUT is read from local memory: GL-rendered pages there go back first.
+            // The CLUT is read from local memory: GL-rendered pages there go back first. Only the pages it really
+            // reads: this game keeps CLUTs in the last page (cbp 16380), and the next-page guess of markRect()
+            // wrapped to page 0, where the frame buffer starts, so each load read a frame-buffer tile back from GL.
             PageSet pages;
             if (tex0.csm == 0u)
-                markRect(pages, tex0.cpsm, tex0.cbp, 1u, 0u, 0u, 16u, 16u);
+                markRectExact(pages, tex0.cpsm, tex0.cbp, 1u, 0u, 0u, 16u, 16u);
             else
-                markRect(pages, tex0.cpsm, tex0.cbp, std::max<uint32_t>(texclut.cbw, 1u),
-                         static_cast<uint32_t>(texclut.cou) << 4u, texclut.cov, 256u, 1u);
+                markRectExact(pages, tex0.cpsm, tex0.cbp, std::max<uint32_t>(texclut.cbw, 1u),
+                              static_cast<uint32_t>(texclut.cou) << 4u, texclut.cov, 256u, 1u);
             if (g_options_stats)
                 m_rec->syncCause = "clut";
             if (m_rec->glOwns(pages))
@@ -6446,7 +7355,7 @@ namespace
 // Host thread. The producer renders with GL; this only picks what to show: the GL render
 // target when it holds everything the display reads, else the frame GSLocalMemory builds from
 // local memory (after asking the producer to write GL-only tiles back).
-PresentationFrame GSGpuBackend::presentAuthoritative(const GSPresentationRequest &request)
+PresentationFrame GSGpuBackend::presentAuthoritative(const GSPresentationRequest &given)
 {
     const uint64_t tWait = nowNs();
     g_hostWantsLock.fetch_add(1, std::memory_order_acq_rel);
@@ -6461,6 +7370,7 @@ PresentationFrame GSGpuBackend::presentAuthoritative(const GSPresentationRequest
     } holdTimer{tHeld};
     Recorder &r = *m_rec;
     HostState &h = *m_host;
+    const GSPresentationRequest request = h.thread && h.hasLatchRequest ? h.lastLatchRequest : given;
     if (h.workerFailed)
     {
         lock.unlock();

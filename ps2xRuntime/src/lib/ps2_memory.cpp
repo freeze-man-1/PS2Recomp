@@ -1851,7 +1851,14 @@ namespace
         uint8_t *out = batch.bytes.data() + item.offset;
         for (const PS2Memory::VifSegment &seg : segs)
         {
-            std::memcpy(out, seg.data, seg.size);
+            // Most pieces are tag halves (8 bytes) or single quadwords: fixed-size copies are inlined, a variable
+            // size is a call into memcpy per piece.
+            if (seg.size == 8u)
+                std::memcpy(out, seg.data, 8u);
+            else if (seg.size == 16u)
+                std::memcpy(out, seg.data, 16u);
+            else
+                std::memcpy(out, seg.data, seg.size);
             out += seg.size;
         }
         batch.items.push_back(item);
@@ -2166,15 +2173,24 @@ void PS2Memory::processPendingTransfers()
     }
 }
 
+// Whether m_completedDmacCauses may be non-empty, so the drain after every I/O register write can skip the lock.
+static std::atomic<bool> g_dmacCausesQueued{true};
+void ps2xNoteDmacCausesRestored() { g_dmacCausesQueued.store(true, std::memory_order_release); }
+
 void PS2Memory::queueCompletedDmacCause(uint32_t cause)
 {
     std::lock_guard<std::mutex> lock(m_completedDmacMutex);
     m_completedDmacCauses.push_back(cause);
+    g_dmacCausesQueued.store(true, std::memory_order_release);
 }
 
 std::vector<uint32_t> PS2Memory::consumeCompletedDmacCauses()
 {
+    static const bool fast = !(std::getenv("PS2X_SCHED_FAST") && std::getenv("PS2X_SCHED_FAST")[0] == '0');
+    if (fast && !g_dmacCausesQueued.load(std::memory_order_acquire))
+        return {};
     std::lock_guard<std::mutex> lock(m_completedDmacMutex);
+    g_dmacCausesQueued.store(false, std::memory_order_relaxed);
     std::vector<uint32_t> causes;
     causes.swap(m_completedDmacCauses);
     return causes;

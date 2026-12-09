@@ -1039,7 +1039,11 @@ void main()
         static thread_local EMSCRIPTEN_WEBGL_CONTEXT_HANDLE ctx = 0;
         if (!ctx)
         {
-            EM_ASM({ GL.offscreenCanvases["ps2xgs"] = new OffscreenCanvas(640, 448); });
+            // Direct display (gs_gpu_backend.cpp GsCommandThread): this thread was created owning the page's #screen
+            // and draws frames straight into it. Otherwise a canvas of its own, whose frames go out as bitmaps.
+            const bool direct = EM_ASM_INT({ return GL.offscreenCanvases["screen"] ? 1 : 0; }) != 0;
+            if (!direct)
+                EM_ASM({ GL.offscreenCanvases["ps2xgs"] = new OffscreenCanvas(640, 448); });
             EmscriptenWebGLContextAttributes a;
             emscripten_webgl_init_context_attributes(&a);
             a.majorVersion = 2;
@@ -1052,7 +1056,7 @@ void main()
             a.enableExtensionsByDefault = true;
             a.proxyContextToMainThread = EMSCRIPTEN_WEBGL_CONTEXT_PROXY_DISALLOW;
             a.renderViaOffscreenBackBuffer = false;
-            ctx = emscripten_webgl_create_context("#ps2xgs", &a);
+            ctx = emscripten_webgl_create_context(direct ? "#screen" : "#ps2xgs", &a);
             if (ctx <= 0)
             {
                 std::fprintf(stderr, "[host:sdl3] web: no WebGL2 context on an OffscreenCanvas for the GS thread\n");

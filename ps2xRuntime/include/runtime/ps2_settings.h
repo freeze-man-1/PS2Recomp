@@ -68,9 +68,33 @@ namespace ps2x::settings
     //   paths.lang_dir       -> PS2X_LANG_DIR
     //   paths.memcard_dir    -> PS2X_MC_DIR      (default: mc0 beside the disc folder's ELF)
     //   paths.state_dir      -> PS2X_STATE_DIR   (default: states beside the disc folder)
+    //   switches.<variable>  -> that variable    (see switches() below)
     void applyToEnvironment(const Settings &s);
 
     void setEnv(const char *name, const std::string &value); // portable setenv (overwrites)
+
+    // Runtime switches the options menu shows as checkboxes (Performance tab), saved as "switches.<variable> = 1 | 0".
+    // applyToEnvironment() sets a variable only when the choice differs from what the runtime does with it unset, so
+    // an untouched switch leaves the runtime's own default (and a variable given on the command line or in the page
+    // address still wins). All of them are read at start-up: a change applies after a restart (a page reload on the
+    // web).
+    struct Switch
+    {
+        const char *env;   // the PS2X_* variable
+        const char *group; // heading in the menu
+        const char *label;
+        const char *tip;
+        bool builtin;      // what the runtime does with the variable unset
+        int webDefault;    // the web build's default: -1 = builtin
+        const char *needs; // another switch that must be on for this one to matter, or nullptr
+        int platform;      // 0 both, 1 native only, 2 web only
+        bool presence;     // the runtime turns it on whenever the variable exists (even "0")
+    };
+    const std::vector<Switch> &switches();          // this build's switches (platform filtered)
+    bool switchDefault(const Switch &w);              // this build's default
+    bool switchValue(const Settings &s, const Switch &w); // the saved choice, else the default
+    bool switchRunning(const Switch &w);              // what the running game started with (its environment)
+    bool switchFromOutside(const Switch &w);          // set on the command line or in the page address
 
     // Options "Restart now": main() records its arguments; restartProcess() saves the settings, clears the variables
     // applyToEnvironment() set (so the saved settings apply again; variables given on the command line stay) and

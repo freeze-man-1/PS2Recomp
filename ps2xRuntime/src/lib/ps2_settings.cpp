@@ -383,6 +383,112 @@ namespace ps2x::settings
 #endif
     }
 
+    const std::vector<Switch> &switches()
+    {
+        static const std::vector<Switch> list = []
+        {
+            const std::vector<Switch> all = {
+                // ---- Speed
+                {"PS2X_GPU_SKIN", "Speed", "Skinned characters on the drawing thread",
+                 "The VU1 thread hands each skinned character (the game's skinPersp program) to the drawing thread\n"
+                 "instead of computing its vertices itself. Needed by the shader below; needs triangle runs.",
+                 false, 1, "PS2X_GS_RUNS", 0, false},
+                {"PS2X_GPU_SKIN_SHADER", "Speed", "Skinned characters in a GPU shader",
+                 "The GPU computes skinned characters' vertices (GPU renderer only).\n"
+                 "Web, a crowded battle: 56 -> 59 fps, slow seconds 16% -> 5%. Native: about the same.",
+                 false, 1, "PS2X_GPU_SKIN", 0, false},
+                {"PS2X_VU1_THREAD", "Speed", "3D geometry on its own thread (VU1)",
+                 "Runs the PS2's vector unit 1 programs beside the game instead of on the game thread.", true, -1,
+                 nullptr, 0, false},
+                {"PS2X_GS_THREAD", "Speed", "Drawing on its own thread",
+                 "The GPU renderer records and draws on its own thread. Off also turns off the VU1 thread.", true, -1,
+                 nullptr, 1, false},
+                {"PS2X_VBLANK_LATCH", "Speed", "Pictures handed over at the vertical blank",
+                 "The VU1 thread marks each finished picture at the blank; the window shows the latest one.\n"
+                 "Off: the window takes each picture itself, as before (web battle: 48 instead of 56 pictures/s).",
+                 true, -1, "PS2X_VU1_THREAD", 0, false},
+                {"PS2X_WEB_DIRECT", "Speed", "Draw straight into the page",
+                 "The drawing thread owns the page's canvas instead of posting each picture to it as a bitmap.\n"
+                 "Same speed; posting bitmaps grew the browser's GPU process by ~8 KB a frame (160 -> 290 MB\n"
+                 "in 3.5 minutes) until a long session crashed it. Off: bitmaps (the fallback without support).",
+                 false, 1, nullptr, 2, false},
+                // ---- Picture
+                {"PS2X_GS_HIGHCOLOR", "Picture", "Smooth colour in 16-bit pictures",
+                 "Keeps 8 bits per channel where the PS2 cut to 5 and skips the dither that hid it (no moving\n"
+                 "contour lines on lit characters). Off: exact 5-bit output, as on the PS2.",
+                 true, -1, nullptr, 0, false},
+                {"PS2X_GS_DITHER", "Picture", "Dither",
+                 "The PS2's 4x4 dither on 16-bit pictures (opaque draws). Off: no dither.", true, -1, nullptr, 0,
+                 false},
+                {"PS2X_GS_ACCURATE", "Picture", "Accurate blending",
+                 "Blends in the shader exactly as the PS2 does. Off: the GPU's fixed blending, approximate.", true, -1,
+                 nullptr, 0, false},
+                {"PS2X_GS_MIPMAP", "Picture", "Mipmaps", "Smaller copies of textures for distant surfaces, as the game asks.",
+                 true, -1, nullptr, 0, false},
+                {"PS2X_GS_HWFILTER", "Picture", "Texture filtering by the GPU",
+                 "Bilinear filtering in the GPU's samplers where it gives the PS2's result. Off: in the shader.", true,
+                 -1, nullptr, 0, false},
+                // ---- Advanced
+                {"PS2X_GS_RUNS", "Advanced (for testing)", "Batch triangles into runs",
+                 "Hands the renderer runs of triangles instead of one call per triangle.", true, -1, nullptr, 0, false},
+                {"PS2X_GS_PACKED", "Advanced (for testing)", "Packed vertex data to the drawing thread",
+                 "The drawing thread decodes the game's packed vertex lists itself.", true, -1, nullptr, 0, false},
+                {"PS2X_SCHED_FAST", "Advanced (for testing)", "Scheduler fast path",
+                 "Skips the game threads' event processing when nothing is pending.", true, -1, nullptr, 0, false},
+                {"PS2X_VIF_GATHER", "Advanced (for testing)", "Gather VIF1 DMA chains",
+                 "Copies each VIF1 DMA chain into one buffer before processing it (experimental).", false, -1, nullptr, 0,
+                 false},
+                // ---- Diagnostics
+                {"PS2X_PERF_LOG", "Diagnostics", "Speed log every second",
+                 "Writes a [perf] line per second (pictures, speed, thread load) to the log.", false, -1, nullptr, 0,
+                 true},
+            };
+            std::vector<Switch> out;
+            for (const Switch &w : all)
+            {
+#if defined(__EMSCRIPTEN__)
+                if (w.platform != 1)
+                    out.push_back(w);
+#else
+                if (w.platform != 2)
+                    out.push_back(w);
+#endif
+            }
+            return out;
+        }();
+        return list;
+    }
+
+    bool switchDefault(const Switch &w)
+    {
+#if defined(__EMSCRIPTEN__)
+        if (w.webDefault >= 0)
+            return w.webDefault != 0;
+#endif
+        return w.builtin;
+    }
+
+    bool switchValue(const Settings &s, const Switch &w)
+    {
+        return s.getBool(std::string("switches.") + w.env, switchDefault(w));
+    }
+
+    bool switchRunning(const Switch &w)
+    {
+        const char *v = std::getenv(w.env);
+        if (!v)
+            return w.builtin;
+        if (w.presence)
+            return true;
+        return *v != '\0' && *v != '0';
+    }
+
+    bool switchFromOutside(const Switch &w)
+    {
+        return std::getenv(w.env) &&
+               std::find(g_setFromFile.begin(), g_setFromFile.end(), std::string(w.env)) == g_setFromFile.end();
+    }
+
     void applyToEnvironment(const Settings &s)
     {
         auto put = [](const char *name, const std::string &value)
@@ -412,6 +518,12 @@ namespace ps2x::settings
         for (const auto &[key, value] : s.values())
             if (key.rfind("env.PS2X_", 0) == 0)
                 put(key.c_str() + 4, value);
+        for (const Switch &w : switches())
+        {
+            const bool on = switchValue(s, w);
+            if (on != w.builtin)
+                put(w.env, on ? "1" : "0");
+        }
     }
 
     std::vector<Language> availableLanguages(const std::filesystem::path &langDir)

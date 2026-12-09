@@ -19,6 +19,13 @@ namespace ps2x
     void startThreadProfiler(const char *thread); // thread_profiler.cpp
 }
 
+namespace ps2x::perf
+{
+    // PS2X_FRAME_TRACE=1 (EeScheduler.cpp prints them once per vertical blank).
+    bool frameTrace();
+    extern std::atomic<uint64_t> traceFlipPosts, traceFlipApplies, traceVu1BusyNs, traceFlipWaitNs;
+}
+
 namespace ps2x::vu1thread
 {
     namespace
@@ -93,6 +100,8 @@ namespace ps2x::vu1thread
 
         void applyPendingDisplayLocked()
         {
+            if (!g_dispPending.empty())
+                ps2x::perf::traceFlipApplies.fetch_add(1u, std::memory_order_relaxed);
             for (std::function<void()> &fn : g_dispPending)
                 fn();
             g_dispPending.clear();
@@ -142,10 +151,16 @@ namespace ps2x::vu1thread
                 s.queue.pop_front();
                 lock.unlock();
 
-                const uint64_t t0 = s.stats ? nowNs() : 0u;
+                static const bool s_trace = ps2x::perf::frameTrace();
+                const uint64_t t0 = s.stats || s_trace ? nowNs() : 0u;
                 run(*job.memory, *job.batch);
-                if (s.stats)
-                    s.statBusyNs.fetch_add(nowNs() - t0, std::memory_order_relaxed);
+                if (s.stats || s_trace)
+                {
+                    const uint64_t ns = nowNs() - t0;
+                    if (s.stats)
+                        s.statBusyNs.fetch_add(ns, std::memory_order_relaxed);
+                    ps2x::perf::traceVu1BusyNs.fetch_add(ns, std::memory_order_relaxed);
+                }
 
                 lock.lock();
                 s.queuedBytes -= job.batch->bytes.size();
@@ -209,6 +224,12 @@ namespace ps2x::vu1thread
     }
 
     bool onWorker() { return t_onWorker; }
+
+    uint64_t backlog()
+    {
+        State &s = state();
+        return s.submitted.load(std::memory_order_relaxed) - s.completed.load(std::memory_order_acquire);
+    }
 
     bool idle()
     {
@@ -282,8 +303,15 @@ namespace ps2x::vu1thread
         if (flip)
         {
             if (tick != s_lastFlipTick)
+            {
                 s_flipBefore = s_lastFlip;
+                ps2x::perf::traceFlipPosts.fetch_add(1u, std::memory_order_relaxed);
+            }
+            static const bool s_trace = ps2x::perf::frameTrace();
+            const uint64_t t0 = s_trace ? nowNs() : 0u;
             waitFor(s_flipBefore, Wait::GsPriv);
+            if (s_trace)
+                ps2x::perf::traceFlipWaitNs.fetch_add(nowNs() - t0, std::memory_order_relaxed);
         }
         const uint64_t seq = postCall(memory, [tick, fn = std::move(fn)]() mutable { deferDisplay(tick, fn); }, 3u);
         if (flip)

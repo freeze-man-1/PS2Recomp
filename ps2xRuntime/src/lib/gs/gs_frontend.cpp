@@ -11,6 +11,10 @@
 #include <cstdlib>
 #include <cstring>
 #include "runtime/gs/gs_packed.h"
+#include "gs_skin.h"
+#if defined(PS2X_HAS_GLES3)
+#include "runtime/gs/gs_gpu_backend.h"
+#endif
 #include <iostream>
 #include <sstream>
 
@@ -535,20 +539,29 @@ GSPresentationRequest GS::buildPresentationRequestUnlocked() const
 void GS::latchHostPresentationFrame()
 {
     GSPresentationRequest request{};
-    {
-        std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
-        if (!m_backend || !m_privRegs)
-        {
-            std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
-            m_hostPresentationFrame.clear();
-            m_hasHostPresentationFrame = false;
-            m_hostPresentationWidth = m_hostPresentationHeight = 0u;
-            return;
-        }
-        request = buildPresentationRequestUnlocked();
-        m_backend->LatchPoint(request);
-    }
+    if (postPresentationLatch(request))
+        finishHostPresentation(request);
+}
 
+bool GS::postPresentationLatch(GSPresentationRequest &request)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    if (!m_backend || !m_privRegs)
+    {
+        std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
+        m_hostPresentationFrame.clear();
+        m_hasHostPresentationFrame = false;
+        m_hostPresentationWidth = m_hostPresentationHeight = 0u;
+        return false;
+    }
+    request = buildPresentationRequestUnlocked();
+    m_backend->LatchPoint(request);
+    return true;
+}
+
+void GS::finishHostPresentation(const GSPresentationRequest &request)
+{
+    m_presentedDisplayKey.store(request.dispfb1 ^ (request.dispfb2 << 1), std::memory_order_relaxed);
     PresentationFrame frame{};
     {
         std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
@@ -912,18 +925,41 @@ bool GS::tryProcessNativeImageUploadPacket(const uint8_t *data, uint32_t sizeByt
 // quarter of the VU1 thread in battle). False, having done nothing: the general loop takes the tag.
 bool GS::packedTriangleLoop(const uint8_t *data, const uint8_t *regs, uint32_t nreg, uint32_t nloop)
 {
+    // A skinPersp packet the VU1 thread did not compute (gs_skin.h): only its tail is written. Unless its record goes
+    // to the GS thread below, the whole packet is computed into `data` before anything reads it.
+    struct SkinFill
+    {
+        ps2x::skin::Pending *pending;
+        uint8_t *loops;
+        void now()
+        {
+            if (pending)
+                pending->fill(loops);
+            pending = nullptr;
+        }
+        ~SkinFill() { now(); }
+    } skin{ps2x::skin::claim(data, regs, nreg, nloop), const_cast<uint8_t *>(data)};
 #if AGRESSIVE_LOGS
     (void)data, (void)regs, (void)nreg, (void)nloop;
     return false;
 #else
     if (!m_backend || !m_runsEnabled || !m_debugHistoryPaused || ps2x::widescreen::enabled())
+    {
+        ps2x::skin::g_why[skin.pending ? 1 : 7] += 1;
         return false;
+    }
     const uint32_t type = m_prim.type;
     if (type != GS_PRIM_TRIANGLE && type != GS_PRIM_TRISTRIP && type != GS_PRIM_TRIFAN)
+    {
+        ps2x::skin::g_why[skin.pending ? 2 : 7] += 1;
         return false;
+    }
     const uint32_t xyz = gsPackedVertexRegs(regs, nreg);
     if (xyz == ~0u || m_vtxCount < 0 || m_vtxCount > 2)
+    {
+        ps2x::skin::g_why[skin.pending ? 3 : 7] += 1;
         return false;
+    }
 
     GSPackedState st;
     std::memcpy(static_cast<void *>(st.queue), m_vtxQueue, sizeof(st.queue));
@@ -957,6 +993,22 @@ bool GS::packedTriangleLoop(const uint8_t *data, const uint8_t *regs, uint32_t n
         drawState = buildDrawState();
         state = &drawState;
     }
+#if defined(PS2X_HAS_GLES3)
+    if (state && skin.pending && GSGpuBackend::active() == m_backend.get() &&
+        GSGpuBackend::active()->SubmitSkinned(*state, st, skin.pending->record->data(), static_cast<uint32_t>(skin.pending->record->size()), nloop))
+    {
+        skin.pending->used = skin.pending->sent = true;
+        skin.pending = nullptr;
+        const uint32_t before = st.count + (nloop - tail) * xyz;
+        st.count = type == GS_PRIM_TRIANGLE ? before % 3u : std::min(before, 2u);
+        gsDecodePacked(st, data + static_cast<size_t>(nloop - tail) * nreg * 16u, regs, nreg, tail, [](const GSVertex *) {});
+        store();
+        return true;
+    }
+#endif
+    if (skin.pending)
+        ps2x::skin::g_why[!state ? 4 : GSGpuBackend::active() != m_backend.get() ? 5 : 6] += 1;
+    skin.now();
     if (state && m_backend->SubmitPacked(*state, st, data, regs, nreg, nloop))
     {
         const uint32_t before = st.count + (nloop - tail) * xyz;

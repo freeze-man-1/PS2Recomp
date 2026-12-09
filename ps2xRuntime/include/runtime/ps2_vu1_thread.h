@@ -14,6 +14,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <new>
+#include <utility>
 #include <vector>
 
 class PS2Memory;
@@ -42,9 +45,28 @@ namespace ps2x::vu1thread
         uint32_t offset = 0u;
         uint32_t size = 0u;
     };
+    // Grows without zero-filling: every byte added is copied in right after (appendSegments), and the batches carry
+    // ~300 MB/s in a busy 3D scene, so a zero fill doubled the game thread's writes.
+    template <typename T>
+    struct NoInitAllocator : std::allocator<T>
+    {
+        template <typename U>
+        struct rebind
+        {
+            using other = NoInitAllocator<U>;
+        };
+        NoInitAllocator() = default;
+        template <typename U>
+        NoInitAllocator(const NoInitAllocator<U> &) noexcept {}
+        template <typename U>
+        void construct(U *p) noexcept { ::new (static_cast<void *>(p)) U; }
+        template <typename U, typename... Args>
+        void construct(U *p, Args &&...args) { ::new (static_cast<void *>(p)) U(std::forward<Args>(args)...); }
+    };
+
     struct Batch
     {
-        std::vector<uint8_t> bytes;
+        std::vector<uint8_t, NoInitAllocator<uint8_t>> bytes;
         std::vector<Item> items;
         std::vector<std::function<void()>> calls;
         void add(uint8_t kind, const uint8_t *data, uint32_t size);
@@ -58,6 +80,8 @@ namespace ps2x::vu1thread
 
     // True when nothing handed to the thread is still queued or running (game thread).
     bool idle();
+    // Batches handed over and not finished yet (PS2X_FRAME_TRACE).
+    uint64_t backlog();
 
     // What decides VIF1 command lengths and the PATH3 mask, followed on the game thread as batches are queued, so
     // GIF_STAT's M3P bit can be answered without waiting: it is the value once everything queued has run.

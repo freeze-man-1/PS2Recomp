@@ -60,8 +60,15 @@ public:
     void SubmitTriangles(const GSDrawState &state, const GSVertex *vertices, uint32_t count) override;
     bool SubmitPacked(const GSDrawState &state, const GSPackedState &start, const uint8_t *data, const uint8_t *regs,
                       uint32_t nreg, uint32_t nloop) override;
+    // A skinPersp call (src/lib/gs/gs_skin.h record) the GS thread turns into the PACKED loop SubmitPacked() would take.
+    bool SubmitSkinned(const GSDrawState &state, const GSPackedState &start, const uint8_t *record, uint32_t bytes, uint32_t nloop);
     // GPU thread: a run of `count` triangles (3 GSVertex each) under batch.state, recorded under one lock.
     void SubmitRun(GSPrimitiveBatch &batch, const uint8_t *vertices, uint32_t count);
+    // GS thread, PS2X_GPU_SKIN_SHADER: records `first` (the strip's first triangle, decoded on the CPU) and then the
+    // whole skinPersp record as a draw of the skinning pass; `bounds` from gs_skin.h screenBounds(). 0: nothing recorded; 1: all of it; 2: only `first`
+    // (the caller records the other triangles).
+    int SubmitSkinRun(GSPrimitiveBatch &batch, const GSVertex *first, const uint8_t *record, uint32_t bytes, uint32_t tris,
+                      const float *bounds);
     void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override;
     void BeginTransfer(const GSTransferCommand &command) override;
     void UploadImage(const uint8_t *data, uint32_t sizeBytes) override;
@@ -100,6 +107,9 @@ public:
     bool onWorker() const;
     void serviceProducer();        // worker setup + flushes requested by the host thread
     void serviceIdle();            // command thread: nothing queued
+#if defined(__EMSCRIPTEN__)
+    void showOnScreen();           // web direct display, GS thread: draw the next snapshot into the page's canvas
+#endif
     void flushGpu();               // replay recorded commands into GL
     void syncPagesToVram(const PageSet &pages); // write gpuDirty tiles over `pages` back
 

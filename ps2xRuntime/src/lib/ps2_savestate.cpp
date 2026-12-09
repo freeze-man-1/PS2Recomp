@@ -28,6 +28,8 @@
 #include <zstd.h>
 #endif
 
+void ps2xNoteDmacCausesRestored(); // ps2_memory.cpp
+
 namespace ps2x::savestate
 {
     namespace
@@ -724,6 +726,7 @@ struct PS2SaveStateAccess
             std::lock_guard lock(m.m_completedDmacMutex);
             m.m_completedDmacCauses = r.podVector<uint32_t>();
         }
+        ps2xNoteDmacCausesRestored();
         return !r.failed();
     }
 

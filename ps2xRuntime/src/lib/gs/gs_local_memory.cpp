@@ -297,7 +297,7 @@ GSTransferSnapshot GSLocalMemory::GetTransferSnapshot() const
     return result;
 }
 
-void GSLocalMemory::DecodeTextureRgba(const GSDrawState &state, uint32_t width, uint32_t height, std::vector<uint32_t> &out)
+void GSLocalMemory::DecodeTextureRgba(const GSDrawState &state, uint32_t width, uint32_t height, GSWords &out)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     out.resize(static_cast<size_t>(width) * height);
@@ -362,7 +362,7 @@ void GSLocalMemory::DecodeTextureRgba(const GSDrawState &state, uint32_t width, 
             out[static_cast<size_t>(y) * width + x] = TexelUnlocked(state, x & maskW, y & maskH);
 }
 
-void GSLocalMemory::DecodeTextureIndices(const GSDrawState &state, uint32_t width, uint32_t height, std::vector<uint8_t> &out)
+void GSLocalMemory::DecodeTextureIndices(const GSDrawState &state, uint32_t width, uint32_t height, GSBytes &out)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     out.resize(static_cast<size_t>(width) * height);
@@ -418,7 +418,7 @@ uint32_t GSLocalMemory::TexelUnlocked(const GSDrawState &state, uint32_t x, uint
 }
 
 void GSLocalMemory::ReadRectRaw(uint32_t psm, uint32_t basePtr, uint32_t bw, uint32_t x0, uint32_t y0,
-                               uint32_t width, uint32_t height, std::vector<uint32_t> &out) const
+                               uint32_t width, uint32_t height, GSWords &out) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     out.resize(static_cast<size_t>(width) * height);

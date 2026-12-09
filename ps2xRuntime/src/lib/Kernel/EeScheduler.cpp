@@ -1,13 +1,44 @@
 #include "runtime/ps2_savestate.h"
 #include "runtime/ps2_movie.h"
 #include <optional>
+#include <utility>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include "runtime/ee_scheduler.h"
+#include "runtime/ps2_vu1_thread.h"
+#include <cstdio>
+
+namespace
+{
+    // PS2X_SCHED_STATS=1 (diagnostic): scheduler call counts every 2 s. PS2X_SCHED_FAST=0: no early exit in
+    // processPendingEvents().
+    struct SchedStats
+    {
+        bool on = std::getenv("PS2X_SCHED_STATS") != nullptr;
+        bool fast = !(std::getenv("PS2X_SCHED_FAST") && std::getenv("PS2X_SCHED_FAST")[0] == '0');
+        uint64_t due = 0, dueTrue = 0, pending = 0, pendingFast = 0, iterations = 0;
+        std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+        void tick()
+        {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last < std::chrono::seconds(2))
+                return;
+            std::fprintf(stderr, "[sched] 2s: checkpointDue %llu (true %llu), processPendingEvents %llu (fast %llu), dispatches %llu\n",
+                         (unsigned long long)due, (unsigned long long)dueTrue, (unsigned long long)pending,
+                         (unsigned long long)pendingFast, (unsigned long long)iterations);
+            due = dueTrue = pending = pendingFast = iterations = 0;
+            last = now;
+        }
+    };
+    SchedStats g_sched;
+
+    uint64_t g_iopCarry = 0u; // EE cycles not handed to the IOP yet (game thread)
+}
 
 namespace ps2x::perf
 {
+    std::atomic<uint64_t> profileVblank{0}; // the last vertical blank, for thread_profiler.cpp (PS2X_PROFILE_RAW)
     // Time the game thread spent waiting for its next event (vertical blank, timer, alarm): idle, not busy.
     std::atomic<uint64_t> eeIdleNs{0u};
     struct IdleTimer
@@ -21,9 +52,22 @@ namespace ps2x::perf
     };
 }
 
+namespace ps2x::perf
+{
+    // PS2X_FRAME_TRACE=1: one line per vertical blank on stderr: the game thread's busy time since the last one, the
+    // VU1 thread's, the game thread's wait for the previous flip, and flips posted / applied by the VU1 thread.
+    bool frameTrace()
+    {
+        static const bool on = std::getenv("PS2X_FRAME_TRACE") != nullptr;
+        return on;
+    }
+    std::atomic<uint64_t> traceFlipPosts{0u}, traceFlipApplies{0u}, traceVu1BusyNs{0u}, traceFlipWaitNs{0u};
+}
+
 namespace ps2x::pacing
 {
     void noteVBlank(); // ps2_runtime.cpp: lets the window present the new picture
+    void postVBlankLatch(PS2Runtime &rt); // ps2_runtime.cpp: the present's latch, in the VU1 thread's order
 }
 #include "runtime/ps2_pacing.h"
 
@@ -157,6 +201,8 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
         std::lock_guard lock(m_eventMutex);
         m_events.clear();
         m_deadlines.clear();
+        updateNextDeadline();
+        g_iopCarry = 0u;
         m_pendingInvocations.clear();
     }
     m_eventSequence = 0;
@@ -204,6 +250,8 @@ void EeScheduler::run()
 
         // Between two guest functions every thread's state is all in its record (threads have no host stacks), so a
         // save state can be taken or loaded here.
+        if (ps2x::savestate::pending() && g_iopCarry != 0u)
+            m_runtime.advanceIopEeCycles(std::exchange(g_iopCarry, 0u)); // the IOP as it would be without the carry here
         if (ps2x::savestate::serviceAtIdle(m_runtime))
             continue; // the machine was replaced by a save state
 
@@ -328,6 +376,8 @@ void EeScheduler::run()
             continue;
         }
         PS2Runtime::RecompiledFunction function = m_runtime.lookupFunction(context.pc);
+        if (g_sched.on)
+            ++g_sched.iterations;
 
         if (checkpointDue(kGuestDispatchCycles))
         {
@@ -397,38 +447,49 @@ void EeScheduler::postEvent(EeEvent event)
     m_eventCv.notify_one();
 }
 
+
 bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
 {
-    accountCycles(cycles);
-
-    if (m_checkpointPending.load(std::memory_order_acquire) ||
-        m_stopRequested.load(std::memory_order_acquire))
+    auto inner = [&]() -> bool
     {
-        return true;
-    }
+        accountCycles(cycles);
 
-    const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
-    if (nextEventCycle != 0u && m_eeCycle >= nextEventCycle)
-    {
-        m_checkpointPending.store(true, std::memory_order_release);
-        return true;
-    }
+        if (m_checkpointPending.load(std::memory_order_acquire) ||
+            m_stopRequested.load(std::memory_order_acquire))
+        {
+            return true;
+        }
 
-    if (m_eeCycle < m_sliceEndCycle)
-    {
+        const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
+        if (nextEventCycle != 0u && m_eeCycle >= nextEventCycle)
+        {
+            m_checkpointPending.store(true, std::memory_order_release);
+            return true;
+        }
+
+        if (m_eeCycle < m_sliceEndCycle)
+        {
+            return false;
+        }
+
+        const GuestThread *running = currentThread();
+        if (running != nullptr && hasReadyAtOrAbovePriority(running->currentPriority))
+        {
+            m_rescheduleRequested = true;
+            m_timeSliceExpired = true;
+            return true;
+        }
+
+        renewTimeSlice();
         return false;
-    }
-
-    const GuestThread *running = currentThread();
-    if (running != nullptr && hasReadyAtOrAbovePriority(running->currentPriority))
-    {
-        m_rescheduleRequested = true;
-        m_timeSliceExpired = true;
-        return true;
-    }
-
-    renewTimeSlice();
-    return false;
+    };
+    if (!g_sched.on)
+        return inner();
+    ++g_sched.due;
+    const bool r = inner();
+    if (r)
+        ++g_sched.dueTrue;
+    return r;
 }
 
 void EeScheduler::accountCycles(uint32_t cycles) noexcept
@@ -436,7 +497,12 @@ void EeScheduler::accountCycles(uint32_t cycles) noexcept
     const uint64_t elapsed = std::max<uint64_t>(1u, cycles);
     m_eeCycle += elapsed;
     m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(elapsed);
-    m_runtime.advanceIopEeCycles(elapsed);
+    // The IOP runs in quanta of 4096 EE cycles and only adds smaller amounts to a carry (IopEmulator::runEeCycles):
+    // keep that carry here, so the ~2.4 million checkpoints per second do not each call through to the IOP. Handing
+    // over any amount at any time is exactly what the IOP's own carry does.
+    g_iopCarry += elapsed;
+    if (g_iopCarry >= 4096u || !g_sched.fast)
+        m_runtime.advanceIopEeCycles(std::exchange(g_iopCarry, 0u));
     if (m_pendingEeTimerInterrupts != 0u)
     {
         m_checkpointPending.store(true, std::memory_order_release);
@@ -1814,6 +1880,25 @@ void EeScheduler::applyPendingPreemption()
 void EeScheduler::processPendingEvents()
 {
     assertExecutor();
+    // Nothing to do unless something is flagged: postEvent() and requestStop() set m_checkpointPending, every change
+    // to m_deadlines updates m_nextDeadlineCycle. This runs twice per guest call, and the locks below cost more than
+    // the guest call itself in light code (on the web each lock is an atomic plus a futex check).
+    if (g_sched.on)
+    {
+        ++g_sched.pending;
+        g_sched.tick();
+    }
+    if (g_sched.fast && !m_checkpointPending.load(std::memory_order_acquire) && m_pendingEeTimerInterrupts == 0u &&
+        !m_rescheduleRequested)
+    {
+        const uint64_t next = m_nextDeadlineCycle.load(std::memory_order_acquire);
+        if (next == 0u || m_eeCycle < next)
+        {
+            if (g_sched.on)
+                ++g_sched.pendingFast;
+            return;
+        }
+    }
     processDueDeadlines();
     const uint32_t timerInterrupts = m_pendingEeTimerInterrupts;
     m_pendingEeTimerInterrupts = 0u;
@@ -1954,7 +2039,27 @@ void EeScheduler::processEvent(const EeEvent &event)
         break;
     case EeEventType::VBlankStart:
         ++m_vsyncTick;
+        ps2x::perf::profileVblank.store(m_vsyncTick, std::memory_order_relaxed);
         ps2x::pacing::noteVBlank();
+        if (ps2x::perf::frameTrace())
+        {
+            using namespace ps2x::perf;
+            static uint64_t s_lastNs = 0u, s_lastIdle = 0u;
+            const uint64_t now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                           std::chrono::steady_clock::now().time_since_epoch()).count());
+            const uint64_t idle = eeIdleNs.load(std::memory_order_relaxed);
+            const uint64_t waitNs = traceFlipWaitNs.exchange(0u);
+            if (s_lastNs != 0u)
+                std::fprintf(stderr, "[ft] v=%llu dt=%.1f ee=%.1f flipWait=%.1f vu1=%.1f post=%llu apply=%llu backlog=%llu fb1=%llx fb2=%llx pmode=%llx\n",
+                             (unsigned long long)m_vsyncTick, (now - s_lastNs) / 1e6,
+                             ((now - s_lastNs) - std::min(now - s_lastNs, idle - s_lastIdle)) / 1e6, waitNs / 1e6,
+                             traceVu1BusyNs.exchange(0u) / 1e6, (unsigned long long)traceFlipPosts.exchange(0u),
+                             (unsigned long long)traceFlipApplies.exchange(0u), (unsigned long long)ps2x::vu1thread::backlog(),
+                             (unsigned long long)m_runtime.memory().gs().dispfb1, (unsigned long long)m_runtime.memory().gs().dispfb2,
+                             (unsigned long long)m_runtime.memory().gs().pmode);
+            s_lastNs = now;
+            s_lastIdle = idle;
+        }
         ps2x::movie::onVBlank(m_runtime, m_vsyncTick, m_eeCycle);
         // PS2X_STALL_LOG=1: report every vertical blank more than 60 ms after the one before.
         if (static const bool s_stallLog = std::getenv("PS2X_STALL_LOG") != nullptr; s_stallLog)
@@ -1966,6 +2071,7 @@ void EeScheduler::processEvent(const EeEvent &event)
             s_last = now;
         }
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
+        ps2x::pacing::postVBlankLatch(m_runtime);
         if ((m_vsyncTick & 1u) != 0u)
         {
             m_runtime.memory().gs().csr.fetch_or(0x2000ull, std::memory_order_acq_rel);

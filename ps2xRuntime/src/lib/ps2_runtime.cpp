@@ -28,6 +28,8 @@
 #include <stdexcept>
 #include <cstdio>
 #include <cstdlib>
+#include <atomic>
+#include <chrono>
 #include <fstream>
 #include <algorithm>
 #include <cctype>
@@ -48,6 +50,81 @@ namespace ps2x::pacing
     std::condition_variable g_cv;
     std::atomic<uint64_t> g_vblanks{0u};
     std::atomic<bool> g_presentsFollowGame{false};
+}
+
+namespace ps2x::vblatch
+{
+    // With the VU1 thread, the present's latch (the point in GS command order whose pictures are shown) is posted by
+    // the VU1 thread when it reaches the vertical blank in its queue, not by the host thread whenever it gets there.
+    // From the host thread it landed before or after the next flip's drawing at random: one picture shown twice and
+    // the next never (battle facing the enemies: ~46 of the game's 60 frames/s reached the screen). A copy of the
+    // display registers taken at the blank is not enough: the GS thread then draws the present after the VU1 thread
+    // started the next frame in that buffer (flicker). The present shows the last latch the GS thread ran
+    // (GSGpuBackend HostState::lastLatchRequest), so the VU1 thread never waits for the host. A blank that comes
+    // late skips its picture (postVBlankLatch): showing every one cost enough to slow the game in heavy frames (speed
+    // dips to 86-91%, felt as lag spikes). Battle on the web: ~56 frames/s at full speed (48 with the host latch).
+    // PS2X_VBLANK_LATCH=0: the host latches, as before.
+    std::mutex g_mutex;
+    std::condition_variable g_cv;
+    GSPresentationRequest g_request{}; // under g_mutex
+    uint64_t g_count = 0u;             // latches posted, under g_mutex
+    uint64_t g_handled = 0u;           // blanks done: latch posted, or picture skipped; under g_mutex
+    std::atomic<uint64_t> g_skipped{0u};  // blanks whose picture was skipped (game behind)
+
+    bool enabled()
+    {
+        static const bool on = []
+        {
+            const char *e = std::getenv("PS2X_VBLANK_LATCH");
+            return ps2x::vu1thread::asyncFlip() && !(e && *e == '0');
+        }();
+        return on;
+    }
+}
+
+namespace ps2x::pacing
+{
+    // EeScheduler, at every vertical blank (game thread): queue the latch behind everything posted before it.
+    void postVBlankLatch(PS2Runtime &rt)
+    {
+        if (!ps2x::vblatch::enabled())
+            return;
+        // Adaptive: skip this blank's picture when the game is behind (the VU1 queue holds work from earlier frames,
+        // or the last blank came late). A dropped picture is barely seen; the extra present's cost slowing the game
+        // is (speed dips felt as lag spikes). PS2X_VBLANK_LATCH_BACKLOG / _LATE_MS tune it (0 = never skip).
+        static const uint64_t s_maxBacklog = []
+        { const char *e = std::getenv("PS2X_VBLANK_LATCH_BACKLOG"); return e ? std::strtoull(e, nullptr, 10) : 0ull; }();
+        static const double s_lateMs = []
+        { const char *e = std::getenv("PS2X_VBLANK_LATCH_LATE_MS"); return e ? std::strtod(e, nullptr) : 20.0; }();
+        static std::chrono::steady_clock::time_point s_last{};
+        const auto now = std::chrono::steady_clock::now();
+        const double gapMs = s_last == std::chrono::steady_clock::time_point{} ? 0.0
+                             : std::chrono::duration<double, std::milli>(now - s_last).count();
+        s_last = now;
+        if ((s_maxBacklog != 0u && ps2x::vu1thread::backlog() >= s_maxBacklog) || (s_lateMs > 0.0 && gapMs > s_lateMs))
+        {
+            ps2x::vblatch::g_skipped.fetch_add(1u, std::memory_order_relaxed);
+            {
+                // Tell the host not to wait for this blank's picture.
+                std::lock_guard<std::mutex> lock(ps2x::vblatch::g_mutex);
+                ++ps2x::vblatch::g_handled;
+            }
+            ps2x::vblatch::g_cv.notify_all();
+            return;
+        }
+        ps2x::vu1thread::post(rt.memory(), [&rt]
+                              {
+                                  std::lock_guard<std::mutex> lock(ps2x::vblatch::g_mutex);
+                                  GSPresentationRequest request{};
+                                  if (rt.gs().postPresentationLatch(request))
+                                  {
+                                      ps2x::vblatch::g_request = request;
+                                      ++ps2x::vblatch::g_count;
+                                  }
+                                  ++ps2x::vblatch::g_handled;
+                                  ps2x::vblatch::g_cv.notify_all();
+                              });
+    }
 }
 
 namespace ps2x::perf
@@ -539,7 +616,43 @@ static const uint8_t *UploadFrame(PS2Runtime *rt, uint32_t &outWidth, uint32_t &
 
     const uint64_t currentTick = rt->eeScheduler().currentVSyncTick();
     const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
-    if (needsLatch)
+    if (needsLatch && ps2x::vblatch::enabled())
+    {
+        // Show the latest latch the VU1 thread posted; wait a little for it when it is behind.
+        static uint64_t s_shownCount = 0u, s_seenHandled = 0u;
+        std::unique_lock<std::mutex> lock(ps2x::vblatch::g_mutex);
+        const bool done = ps2x::vblatch::g_cv.wait_for(lock, std::chrono::milliseconds(50), []
+                                                       { return ps2x::vblatch::g_count != s_shownCount ||
+                                                                ps2x::vblatch::g_handled != s_seenHandled; });
+        s_seenHandled = ps2x::vblatch::g_handled;
+        if (done && ps2x::vblatch::g_count == s_shownCount)
+        {
+            // Only skipped blanks (the game is behind): keep the last picture, and don't wait again this blank.
+            s_lastPresentationTick = currentTick;
+            if (s_hasUploadedFrame)
+            {
+                outWidth = (s_lastWidth != 0u) ? s_lastWidth : FB_WIDTH;
+                outHeight = (s_lastHeight != 0u) ? s_lastHeight : DEFAULT_DISPLAY_HEIGHT;
+                return nullptr;
+            }
+        }
+        else if (done)
+        {
+            s_shownCount = ps2x::vblatch::g_count;
+            const GSPresentationRequest request = ps2x::vblatch::g_request;
+            lock.unlock(); // the VU1 thread does not wait for the present: it shows the newest latch the GS thread ran
+            rt->gs().finishHostPresentation(request);
+            s_lastPresentationTick = currentTick;
+            s_hasLatchedInitialFrame = true;
+        }
+        else if (s_hasUploadedFrame)
+        {
+            outWidth = (s_lastWidth != 0u) ? s_lastWidth : FB_WIDTH;
+            outHeight = (s_lastHeight != 0u) ? s_lastHeight : DEFAULT_DISPLAY_HEIGHT;
+            return nullptr;
+        }
+    }
+    else if (needsLatch)
     {
         rt->gs().latchHostPresentationFrame();
         s_lastPresentationTick = currentTick;
