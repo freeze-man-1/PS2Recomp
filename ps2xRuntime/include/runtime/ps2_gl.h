@@ -18,6 +18,7 @@
     X(glActiveTexture, PFNGLACTIVETEXTUREPROC) \
     X(glAttachShader, PFNGLATTACHSHADERPROC) \
     X(glBeginQuery, PFNGLBEGINQUERYPROC) \
+    X(glBeginTransformFeedback, PFNGLBEGINTRANSFORMFEEDBACKPROC) \
     X(glBindBuffer, PFNGLBINDBUFFERPROC) \
     X(glBindBufferBase, PFNGLBINDBUFFERBASEPROC) \
     X(glBindFramebuffer, PFNGLBINDFRAMEBUFFERPROC) \
@@ -54,6 +55,7 @@
     X(glEnable, PFNGLENABLEPROC) \
     X(glEnableVertexAttribArray, PFNGLENABLEVERTEXATTRIBARRAYPROC) \
     X(glEndQuery, PFNGLENDQUERYPROC) \
+    X(glEndTransformFeedback, PFNGLENDTRANSFORMFEEDBACKPROC) \
     X(glFenceSync, PFNGLFENCESYNCPROC) \
     X(glFlush, PFNGLFLUSHPROC) \
     X(glFramebufferTexture2D, PFNGLFRAMEBUFFERTEXTURE2DPROC) \
@@ -63,6 +65,7 @@
     X(glGenSamplers, PFNGLGENSAMPLERSPROC) \
     X(glGenTextures, PFNGLGENTEXTURESPROC) \
     X(glGenVertexArrays, PFNGLGENVERTEXARRAYSPROC) \
+    X(glGetError, PFNGLGETERRORPROC) \
     X(glGetIntegerv, PFNGLGETINTEGERVPROC) \
     X(glGetProgramInfoLog, PFNGLGETPROGRAMINFOLOGPROC) \
     X(glGetProgramiv, PFNGLGETPROGRAMIVPROC) \
@@ -85,6 +88,7 @@
     X(glTexParameteri, PFNGLTEXPARAMETERIPROC) \
     X(glTexStorage2D, PFNGLTEXSTORAGE2DPROC) \
     X(glTexSubImage2D, PFNGLTEXSUBIMAGE2DPROC) \
+    X(glTransformFeedbackVaryings, PFNGLTRANSFORMFEEDBACKVARYINGSPROC) \
     X(glUniform1f, PFNGLUNIFORM1FPROC) \
     X(glUniform1i, PFNGLUNIFORM1IPROC) \
     X(glUniform2f, PFNGLUNIFORM2FPROC) \
@@ -106,6 +110,7 @@ PS2X_GL_FUNCTIONS(PS2X_GL_DECLARE)
 #define glActiveTexture ps2x_glActiveTexture
 #define glAttachShader ps2x_glAttachShader
 #define glBeginQuery ps2x_glBeginQuery
+#define glBeginTransformFeedback ps2x_glBeginTransformFeedback
 #define glBindBuffer ps2x_glBindBuffer
 #define glBindBufferBase ps2x_glBindBufferBase
 #define glBindFramebuffer ps2x_glBindFramebuffer
@@ -142,6 +147,7 @@ PS2X_GL_FUNCTIONS(PS2X_GL_DECLARE)
 #define glEnable ps2x_glEnable
 #define glEnableVertexAttribArray ps2x_glEnableVertexAttribArray
 #define glEndQuery ps2x_glEndQuery
+#define glEndTransformFeedback ps2x_glEndTransformFeedback
 #define glFenceSync ps2x_glFenceSync
 #define glFlush ps2x_glFlush
 #define glFramebufferTexture2D ps2x_glFramebufferTexture2D
@@ -151,6 +157,7 @@ PS2X_GL_FUNCTIONS(PS2X_GL_DECLARE)
 #define glGenSamplers ps2x_glGenSamplers
 #define glGenTextures ps2x_glGenTextures
 #define glGenVertexArrays ps2x_glGenVertexArrays
+#define glGetError ps2x_glGetError
 #define glGetIntegerv ps2x_glGetIntegerv
 #define glGetProgramInfoLog ps2x_glGetProgramInfoLog
 #define glGetProgramiv ps2x_glGetProgramiv
@@ -173,6 +180,7 @@ PS2X_GL_FUNCTIONS(PS2X_GL_DECLARE)
 #define glTexParameteri ps2x_glTexParameteri
 #define glTexStorage2D ps2x_glTexStorage2D
 #define glTexSubImage2D ps2x_glTexSubImage2D
+#define glTransformFeedbackVaryings ps2x_glTransformFeedbackVaryings
 #define glUniform1f ps2x_glUniform1f
 #define glUniform1i ps2x_glUniform1i
 #define glUniform2f ps2x_glUniform2f
