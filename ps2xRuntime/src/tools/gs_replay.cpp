@@ -26,6 +26,14 @@
 #include <string>
 #include <vector>
 
+#include "ps2_runtime.h"
+
+// The runtime library refers to the generated game's function table; the replay runs no game code, so it is empty.
+extern const uint32_t g_ps2RecompiledFunctionTableBase = 0u;
+extern const uint32_t g_ps2RecompiledFunctionTableEnd = 0u;
+extern const uint32_t g_ps2RecompiledFunctionTableSlotCount = 0u;
+PS2Runtime::RecompiledFunction g_ps2RecompiledFunctionTable[1] = {};
+
 namespace ps2x
 {
     void startThreadProfiler(const char *thread); // thread_profiler.cpp
