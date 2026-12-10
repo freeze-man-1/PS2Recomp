@@ -2095,9 +2095,10 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
             const unsigned int control = _mm_getcsr();
             _mm_setcsr(control | _MM_ROUND_TOWARD_ZERO | 0x8040u); // FTZ | DAZ
             // PS2X_SKIN_REFCHECK=1: computes every covered skinPersp packet with gs/gs_skin.h beside the program and
-            // compares them; also times the program. PS2X_GPU_SKIN=1: covered calls skip the program (skinDraw()).
+            // compares them; also times the program. PS2X_GPU_SKIN (default on): covered calls skip the program (skinDraw()).
             static const bool refCheck = std::getenv("PS2X_SKIN_REFCHECK") && std::getenv("PS2X_SKIN_REFCHECK")[0] == '1';
-            static const bool gpuSkin = std::getenv("PS2X_GPU_SKIN") && std::getenv("PS2X_GPU_SKIN")[0] == '1';
+            // On unless PS2X_GPU_SKIN=0 (bit-exact; see docs/web-renderer-plan.md D).
+            static const bool gpuSkin = [] { const char *e = std::getenv("PS2X_GPU_SKIN"); return !e || e[0] != '0'; }();
             const bool isSkin = (gpuSkin || refCheck) && (m_state.pc == 0u || m_state.pc == 0x2d78u) &&
                                 std::strcmp(program->name, "skinPersp") == 0;
             if (isSkin && gpuSkin && !refCheck && !verify && !(captureDir && *captureDir) &&

@@ -391,8 +391,9 @@ namespace ps2x::settings
                 // ---- Speed
                 {"PS2X_GPU_SKIN", "Speed", "Skinned characters on the drawing thread",
                  "The VU1 thread hands each skinned character (the game's skinPersp program) to the drawing thread\n"
-                 "instead of computing its vertices itself. Needed by the shader below; needs triangle runs.",
-                 false, 1, "PS2X_GS_RUNS", 0, false},
+                 "instead of computing its vertices itself. Needed by the shader below; needs triangle runs.\n"
+                 "Native, crowded battle with the camera turning: 57 -> 60 fps.",
+                 true, -1, "PS2X_GS_RUNS", 0, false},
                 {"PS2X_GPU_SKIN_SHADER", "Speed", "Skinned characters in a GPU shader",
                  "The GPU computes skinned characters' vertices (GPU renderer only).\n"
                  "Web, a crowded battle: 56 -> 59 fps, slow seconds 16% -> 5%. Native: about the same.",
