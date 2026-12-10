@@ -650,6 +650,33 @@ void EeScheduler::syncHostTime() noexcept
     }
 }
 
+namespace
+{
+    // throttleYield(): guest time the executor's yields have used up, as a host clock time; executor only.
+    std::chrono::steady_clock::time_point g_yieldClock{};
+}
+
+void EeScheduler::throttleYield(uint32_t cycles)
+{
+    if (!m_hostTiming || m_checkpointPending.load(std::memory_order_acquire))
+        return;
+    const GuestThread *running = currentThread();
+    if (running == nullptr)
+        return;
+    const auto now = std::chrono::steady_clock::now();
+    if (!hasReadyAtOrAbovePriority(running->currentPriority))
+    {
+        idleUntilNextEvent();
+        g_yieldClock = std::chrono::steady_clock::now();
+        return;
+    }
+    g_yieldClock = std::max(g_yieldClock, now) + hostTime(eeCyclesToHostDuration(cycles));
+    if (g_yieldClock - now < std::chrono::milliseconds(2))
+        return;
+    idleUntilNextEvent();
+    g_yieldClock = std::chrono::steady_clock::now();
+}
+
 void EeScheduler::idleUntilNextEvent()
 {
     std::unique_lock lock(m_eventMutex);

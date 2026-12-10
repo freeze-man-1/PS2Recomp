@@ -292,6 +292,11 @@ public:
     [[nodiscard]] bool hostTiming() const noexcept { return m_hostTiming; }
     // Host timing: bring the guest clock, the EE timers and the IOP up to the host clock (executor only).
     void syncHostTime() noexcept;
+    // Host timing: a yield (RotateThreadReadyQueue) inside a wait loop. A yield that hands over to nobody sleeps
+    // until the next event; yields handing over between threads are charged `cycles` each against the host clock, and
+    // once they are clearly ahead of it the guest sleeps until the next event, as the cycle-counting path does when
+    // its charged cycles run ahead (movie playback polls this way). No-op when counting cycles.
+    void throttleYield(uint32_t cycles);
 
     // Kernel object API. All calls except postEvent/requestStop execute on the
     // EE executor and therefore need no host synchronization.

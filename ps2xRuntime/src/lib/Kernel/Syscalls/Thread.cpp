@@ -132,6 +132,7 @@ namespace ps2_syscalls
             if (!interruptSafe)
             {
                 ee.accountCycles(kYieldCycles);
+                ee.throttleYield(kYieldCycles);
             }
             const int result = ee.rotateReadyQueue(static_cast<int>(getRegU32(ctx, 4)), interruptSafe);
             setReturnS32(ctx, result);
