@@ -995,7 +995,8 @@ bool GS::packedTriangleLoop(const uint8_t *data, const uint8_t *regs, uint32_t n
     }
 #if defined(PS2X_HAS_GLES3)
     if (state && skin.pending && GSGpuBackend::active() == m_backend.get() &&
-        GSGpuBackend::active()->SubmitSkinned(*state, st, skin.pending->record->data(), static_cast<uint32_t>(skin.pending->record->size()), nloop))
+        GSGpuBackend::active()->SubmitSkinned(*state, st, skin.pending->recordBytes, skin.pending->writeRecord, skin.pending, nloop,
+                                              skin.pending->plain))
     {
         skin.pending->used = skin.pending->sent = true;
         skin.pending = nullptr;
@@ -1006,8 +1007,10 @@ bool GS::packedTriangleLoop(const uint8_t *data, const uint8_t *regs, uint32_t n
         return true;
     }
 #endif
+#if defined(PS2X_HAS_GLES3)
     if (skin.pending)
         ps2x::skin::g_why[!state ? 4 : GSGpuBackend::active() != m_backend.get() ? 5 : 6] += 1;
+#endif
     skin.now();
     if (state && m_backend->SubmitPacked(*state, st, data, regs, nreg, nloop))
     {

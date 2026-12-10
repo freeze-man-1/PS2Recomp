@@ -18,6 +18,7 @@
 #include "ThreadNaming.h"
 #include "runtime/gs/gs_gpu_backend.h"
 #include "runtime/gs/gs_packed.h"
+#include "gs_plain.h"
 #include "gs_skin.h"
 // skinPersp 698 records (gs_skin.h unwrappedXYW): the screen positions of triangle `tri` of the strip (vertices
 // tri .. tri + 2) without the 12.4 wrap, so that the GPU clips what the program would have. False when a vertex is
@@ -5878,8 +5879,10 @@ public:
         if ((before >> 9) != (m_draws >> 9))
             wake();
     }
-    // A skinPersp record (gs_skin.h): decoded on the thread into the PACKED loop it stands for.
-    void submitSkinned(const GSDrawState &state, const GSPackedState &start, const uint8_t *record, uint32_t bytes, uint32_t nloop)
+    // A skinPersp record (gs_skin.h), or a plainPersp one (gs_plain.h): decoded on the thread into the PACKED loop it
+    // stands for.
+    void submitSkinned(const GSDrawState &state, const GSPackedState &start, uint32_t bytes, void (*write)(const void *, uint8_t *),
+                       const void *source, uint32_t nloop, bool plain)
     {
         std::lock_guard<std::mutex> lock(m_producer);
         if (!m_haveState || std::memcmp(&m_state, &state, sizeof(m_state)) != 0)
@@ -5893,7 +5896,7 @@ public:
         ph.regs[0] = 2u, ph.regs[1] = 1u, ph.regs[2] = 4u;
         ph.nreg = 3u;
         ph.nloop = nloop;
-        put(Type::Skinned, &ph, sizeof(ph), record, bytes);
+        put(plain ? Type::Plain : Type::Skinned, &ph, sizeof(ph), bytes, write, source);
         const uint32_t before = m_draws;
         m_draws += nloop;
         if ((before >> 9) != (m_draws >> 9))
@@ -5948,7 +5951,7 @@ public:
 
 private:
     struct PackedHeader { GSPackedState start; uint8_t regs[16]; uint32_t nreg; uint32_t nloop; };
-    enum class Type : uint32_t { Skip, State, Draw, Triangles, Packed, Skinned, LoadClut, BeginTransfer, Upload, TextureFlush, Finish, Latch, Call };
+    enum class Type : uint32_t { Skip, State, Draw, Triangles, Packed, Skinned, Plain, LoadClut, BeginTransfer, Upload, TextureFlush, Finish, Latch, Call };
     struct Header { uint32_t bytes; Type type; uint32_t payload; uint32_t pad; };
     static constexpr uint64_t kRing = 8u << 20u;
 
@@ -5960,6 +5963,12 @@ private:
             wake();
     }
     void put(Type type, const void *a, uint32_t na, const void *b, uint32_t nb) // m_producer held
+    {
+        put(type, a, na, nb, nullptr, b);
+    }
+    // As above, with the `nb` bytes after `a` written in place by write(source, at) (or copied from `source` when
+    // write is null): a record built straight into the ring is not copied twice.
+    void put(Type type, const void *a, uint32_t na, uint32_t nb, void (*write)(const void *, uint8_t *), const void *source)
     {
         const uint32_t bytes = (static_cast<uint32_t>(sizeof(Header)) + na + nb + 15u) & ~15u;
         uint64_t w = m_written.load(std::memory_order_relaxed);
@@ -5994,7 +6003,12 @@ private:
         if (na != 0u)
             std::memcpy(p + sizeof(h), a, na);
         if (nb != 0u)
-            std::memcpy(p + sizeof(h) + na, b, nb);
+        {
+            if (write)
+                write(source, p + sizeof(h) + na);
+            else
+                std::memcpy(p + sizeof(h) + na, source, nb);
+        }
         m_written.store(w + bytes, std::memory_order_release);
     }
     void wake()
@@ -6092,6 +6106,7 @@ private:
             break;
         case Type::Packed:
         case Type::Skinned:
+        case Type::Plain:
         {
             PackedHeader ph;
             std::memcpy(static_cast<void *>(&ph), d, sizeof(ph));
@@ -6105,6 +6120,24 @@ private:
             const bool unwrapAll = h.type == Type::Skinned && ph.start.count == 0u && ph.start.type == GS_PRIM_TRISTRIP;
             if (h.type == Type::Skinned)
                 m_skinXyw.clear();
+            if (h.type == Type::Plain)
+            {
+                m_skinXyw.clear(); // the program clips nothing it hands over: nothing to unwrap
+#if !defined(__EMSCRIPTEN__)
+                const unsigned int control = _mm_getcsr();
+                _mm_setcsr(control | _MM_ROUND_TOWARD_ZERO | 0x8040u); // the VU's rounding, FTZ | DAZ
+#endif
+                const bool ok = ps2x::plain::decodeRecord(loops, h.payload - sizeof(ph), m_skinPacket);
+#if !defined(__EMSCRIPTEN__)
+                _mm_setcsr(control);
+#endif
+                if (!ok || m_skinPacket.size() != static_cast<size_t>(ph.nloop) * 48u)
+                {
+                    std::fprintf(stderr, "[gpuplain] bad record dropped\n");
+                    break;
+                }
+                loops = m_skinPacket.data();
+            }
             if (h.type == Type::Skinned)
             {
                 if (!m_skinScratch)
@@ -6821,14 +6854,14 @@ void GSGpuBackend::SubmitTriangles(const GSDrawState &state, const GSVertex *ver
     GSRasterBackend::SubmitTriangles(state, vertices, count);
 }
 
-bool GSGpuBackend::SubmitSkinned(const GSDrawState &state, const GSPackedState &start, const uint8_t *record, uint32_t bytes,
-                                 uint32_t nloop)
+bool GSGpuBackend::SubmitSkinned(const GSDrawState &state, const GSPackedState &start, uint32_t bytes,
+                                 void (*write)(const void *, uint8_t *), const void *source, uint32_t nloop, bool plain)
 {
     static const bool enabled = [] { const char *e = std::getenv("PS2X_GS_PACKED"); return !(e && *e == '0'); }();
     GsCommandThread *q = queue();
     if (!enabled || !q)
         return false;
-    q->submitSkinned(state, start, record, bytes, nloop);
+    q->submitSkinned(state, start, bytes, write, source, nloop, plain);
     return true;
 }
 

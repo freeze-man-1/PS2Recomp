@@ -481,6 +481,24 @@ void PS2Memory::resetEeTimers() noexcept
     m_eeTimerDeadline = 0u;
 }
 
+std::unordered_map<uint32_t, uint32_t> IoRegisterFile::toMap() const
+{
+    std::unordered_map<uint32_t, uint32_t> out(m_other.size() + 256u);
+    for (uint32_t w = 0; w < kCount; ++w)
+        if (present(w))
+            out[m_slots[w].first] = m_slots[w].second;
+    for (const auto &[address, slot] : m_other)
+        out[address] = slot.second;
+    return out;
+}
+
+void IoRegisterFile::assign(const std::unordered_map<uint32_t, uint32_t> &registers)
+{
+    clear();
+    for (const auto &[address, value] : registers)
+        (*this)[address] = value;
+}
+
 void PS2Memory::ioRegistersReplaced() noexcept
 {
     g_gifStat = nullptr; // pointed into the old map's nodes
@@ -509,7 +527,7 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
 
     constexpr uint32_t kGifStat = 0x10003020u;
     constexpr uint32_t kGifFqcMask = 0x1F000000u;
-    // Runs at every scheduler checkpoint: remember where the register lives (map nodes do not move).
+    // Runs at every scheduler checkpoint: remember where the register lives (slots do not move).
     if (g_gifStat == nullptr)
     {
         auto gifStatIt = m_ioRegisters.find(kGifStat);

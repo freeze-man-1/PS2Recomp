@@ -254,7 +254,7 @@ namespace ps2x::skin
         std::memcpy(out, &tag, 16u);
     }
 
-    bool buildRecord(const uint8_t *m, const Call &c, std::vector<uint8_t> &out)
+    size_t recordSize(const uint8_t *m, const Call &c, uint32_t &boneLo, uint32_t &boneHi)
     {
         // Only the low 10 bits of an index matter (VU addresses wrap at 1024 qwords); the bits above are the
         // weight's mantissa.
@@ -267,17 +267,32 @@ namespace ps2x::skin
                 hi = std::max(hi, b + 4u);
             }
         if (hi > 1024u || lo < 5u * c.n)
-            return false;
+            return 0u;
+        boneLo = lo, boneHi = hi;
+        return sizeof(RecordHeader) + static_cast<size_t>(hi - lo) * 16u + static_cast<size_t>(c.n) * 80u;
+    }
+
+    void writeRecord(const uint8_t *m, const Call &c, uint32_t lo, uint32_t hi, uint8_t *out)
+    {
         RecordHeader h{c, lo, hi};
         h.call.top = 0u;
-        const size_t bones = static_cast<size_t>(hi - lo) * 16u, verts = static_cast<size_t>(c.n) * 80u;
-        out.resize(sizeof(h) + bones + verts);
-        std::memcpy(out.data(), &h, sizeof(h));
-        uint8_t *p = out.data() + sizeof(h);
-        for (uint32_t q = lo; q < hi; ++q, p += 16)
-            std::memcpy(p, m + (q & 0x3FFu) * 16u, 16u);
-        for (uint32_t q = 0; q < 5u * c.n; ++q, p += 16)
-            std::memcpy(p, m + ((c.top + q) & 0x3FFu) * 16u, 16u);
+        std::memcpy(out, &h, sizeof(h));
+        uint8_t *p = out + sizeof(h);
+        std::memcpy(p, m + lo * 16u, (hi - lo) * 16u); // hi <= 1024: no wrap
+        p += (hi - lo) * 16u;
+        const uint32_t first = std::min<uint32_t>(5u * c.n, 1024u - (c.top & 0x3FFu));
+        std::memcpy(p, m + (c.top & 0x3FFu) * 16u, first * 16u);
+        std::memcpy(p + first * 16u, m, (5u * c.n - first) * 16u);
+    }
+
+    bool buildRecord(const uint8_t *m, const Call &c, std::vector<uint8_t> &out)
+    {
+        uint32_t lo, hi;
+        const size_t bytes = recordSize(m, c, lo, hi);
+        if (bytes == 0u)
+            return false;
+        out.resize(bytes);
+        writeRecord(m, c, lo, hi, out.data());
         return true;
     }
 

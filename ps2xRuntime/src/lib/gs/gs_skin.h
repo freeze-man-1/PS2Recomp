@@ -131,6 +131,10 @@ namespace ps2x::skin
 
     // False when the palette rows are not where a record can carry them (above the vertices).
     bool buildRecord(const uint8_t *m, const Call &c, std::vector<uint8_t> &out);
+    // The same in two steps, so the record can be written where it goes (the GS ring): its size (0 when buildRecord()
+    // would fail; `boneLo` / `boneHi` are for writeRecord()), then its bytes.
+    size_t recordSize(const uint8_t *m, const Call &c, uint32_t &boneLo, uint32_t &boneHi);
+    void writeRecord(const uint8_t *m, const Call &c, uint32_t boneLo, uint32_t boneHi, uint8_t *out);
 
     // Fills `packet` (3 qwords per vertex, no tag) from a record. `scratch` is a 16 KB VU memory image.
     // `xyw`, when given, gets unwrappedXYW() per vertex for 698 records (emptied for the others).
@@ -173,20 +177,27 @@ namespace ps2x::skin
 
     // ---- Hand-over from the VU1 thread to the GS front end ---------------------------------------------------------
     // The VU1 thread writes the packet's tag and its last vertices (the ones the front end replays for its registers)
-    // and kicks it with `pending` set. The front end either sends `record` to the GS thread, or calls fill() first:
+    // and kicks it with `pending` set. The front end either sends the record to the GS thread, or calls fill() first:
     // then the whole packet is computed into the bytes it is about to read, exactly as the program would have.
     struct Pending
     {
         const uint8_t *vu;   // VU data memory
-        const Call *call;
+        const void *call;    // skin::Call or plain::Call
+        uint32_t n;          // vertices
         uint32_t out;        // packet qword address
-        const std::vector<uint8_t> *record;
+        // The record that stands for the packet, written straight into the GS ring when it is sent.
+        uint32_t recordBytes;
+        void (*writeRecord)(const void *pending, uint8_t *out);
+        const void *recordSource; // what writeRecord() reads besides vu and call
+        void (*compute)(const Pending &, uint8_t *loops);
+        uint32_t top = 0u;   // plainPersp: the vertices' qword address
+        bool plain = false;  // a plainPersp record (gs_plain.h), not a skinPersp one
         bool used = false;   // the front end saw the packet (sent the record or filled it)
         bool sent = false;
 
         void fill(uint8_t *loops) // the packet's loops, wherever the front end reads them
         {
-            vertexRange(vu, *call, 0u, call->n, loops);
+            compute(*this, loops);
             used = true;
         }
     };
@@ -197,7 +208,7 @@ namespace ps2x::skin
     inline Pending *claim(const uint8_t *loops, const uint8_t *regs, uint32_t nreg, uint32_t nloop)
     {
         Pending *p = g_pending;
-        if (!p || p->used || nloop != p->call->n || nreg != 3u || regs[0] != 2u || regs[1] != 1u || regs[2] != 4u)
+        if (!p || p->used || nloop != p->n || nreg != 3u || regs[0] != 2u || regs[1] != 1u || regs[2] != 4u)
             return nullptr;
         const uint32_t tail = std::min<uint32_t>(nloop, 4u);
         const uint8_t *mine = p->vu + (p->out + 1u + 3u * (nloop - tail)) * 16u;

@@ -812,6 +812,10 @@ namespace ps2x::iop::detail
         // any SIF/RPC latency the IOP side is expected to have, and RPCs are serviced
         // synchronously through handleRpc() regardless.
         constexpr uint64_t kBatchEeCycles = 4096u;
+        // No module of its own (every one answered natively): no thread, timer, DMA or callback can be pending, as
+        // only IOP code starts them. IOP time stands still until a module loads; its timers count from then.
+        if (m_impl->modules.empty())
+            return;
         const uint64_t total = m_impl->eeCycleCarry + eeCycles;
         if (total < kBatchEeCycles)
         {

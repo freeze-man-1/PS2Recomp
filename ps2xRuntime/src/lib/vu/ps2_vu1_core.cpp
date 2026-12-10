@@ -6,6 +6,7 @@
 #include "ps2_vu1_detail.h"
 #include "ps2_vu1_native.h"
 #include "programs/auto_common.h"
+#include "../gs/gs_plain.h"
 #include "../gs/gs_skin.h"
 
 #include <algorithm>
@@ -1990,21 +1991,38 @@ namespace
         if (n < 5u || 5u * n > 696u || top + 5u * n > 1024u || out + 1u + 3u * n > 1024u || !apart ||
             !prepare(vu, s, top, n, call) || (s.vi12 == 698u && !clipOk))
             return false;
-        static thread_local std::vector<uint8_t> record;
-        if (!buildRecord(vu, call, record))
+        static thread_local uint32_t bones[2];
+        const size_t bytes = recordSize(vu, call, bones[0], bones[1]);
+        if (bytes == 0u)
             return false;
+        // PS2X_GPU_SKIN_CHECK=1: the record carries the packet too, for the GS thread to compare.
         static const bool check = std::getenv("PS2X_GPU_SKIN_CHECK") && std::getenv("PS2X_GPU_SKIN_CHECK")[0] == '1';
+        static thread_local std::vector<uint8_t> record;
         if (check)
         {
-            const size_t at = record.size();
-            record.resize(at + 48u * n);
+            record.resize(bytes + 48u * n);
+            writeRecord(vu, call, bones[0], bones[1], record.data());
             for (uint32_t i = 0; i < n; ++i)
-                vertexPacket(vu, call, i, record.data() + at + 48u * i);
+                vertexPacket(vu, call, i, record.data() + bytes + 48u * i);
         }
         uint8_t *packet = vu + out * 16u;
         packetTag(call, packet);
         vertexRange(vu, call, n - 4u, 4u, packet + 16u + 48u * (n - 4u));
-        Pending pending{vu, &call, out, &record};
+        using Write = void (*)(const void *, uint8_t *);
+        const Write fromVu = [](const void *p, uint8_t *at)
+        {
+            const Pending &q = *static_cast<const Pending *>(p);
+            const uint32_t *b = static_cast<const uint32_t *>(q.recordSource);
+            writeRecord(q.vu, *static_cast<const Call *>(q.call), b[0], b[1], at);
+        };
+        const Write fromCopy = [](const void *p, uint8_t *at)
+        {
+            const auto &r = *static_cast<const std::vector<uint8_t> *>(static_cast<const Pending *>(p)->recordSource);
+            std::memcpy(at, r.data(), r.size());
+        };
+        Pending pending{vu, &call, n, out, static_cast<uint32_t>(check ? record.size() : bytes), check ? fromCopy : fromVu,
+                        check ? static_cast<const void *>(&record) : bones,
+                        [](const Pending &p, uint8_t *loops) { vertexRange(p.vu, *static_cast<const Call *>(p.call), 0u, p.n, loops); }};
         g_pending = &pending;
         s_kickPath1(owner, out);
         g_pending = nullptr;
@@ -2035,6 +2053,93 @@ namespace
                          (unsigned long long)calls, (unsigned long long)taken, (unsigned long long)sent,
                          taken ? double(vertices) / taken : 0.0, (unsigned long long)g_why[1], (unsigned long long)g_why[2],
                          (unsigned long long)g_why[3], (unsigned long long)g_why[4], (unsigned long long)g_why[5], (unsigned long long)g_why[6]);
+        }
+        return true;
+    }
+}
+
+namespace
+{
+    // plainPersp (gs/gs_plain.h): whether this call is one the C++ covers, with what it needs. Writes 1023.y as the
+    // program's setup does (the program writes the same value when it runs after all).
+    struct PlainCall
+    {
+        ps2x::plain::Call call;
+        uint32_t top, out, other; // vertices, the packet, the other output buffer (vi13)
+        bool fresh;
+    };
+    bool plainCovered(const VU1State &st, uint8_t *vu, PlainCall &pc)
+    {
+        using namespace ps2x::plain;
+        pc.fresh = st.pc == 0u;
+        const uint32_t n = st.itop;
+        pc.top = st.top & 0x3FFu;
+        pc.out = pc.fresh ? 764u : (static_cast<uint32_t>(st.vi[14]) & 0x3FFu);
+        pc.other = pc.fresh ? 552u : (static_cast<uint32_t>(st.vi[13]) & 0x3FFu);
+        if (n < 5u || pc.top + 4u * n > 976u || pc.out + 1u + 3u * n > 1024u ||
+            !(pc.out >= pc.top + 4u * n || pc.out + 1u + 3u * n <= pc.top))
+            return false;
+        const Setup s = pc.fresh ? setupFromMemory(vu) : ps2x::skin::setupFromRegisters(st.vf, vu);
+        return prepare(vu, s, n, pc.call) && allInside(pc.call, vu + pc.top * 16u);
+    }
+
+    // PS2X_GPU_PLAIN (default on; =0 runs every call): a covered plainPersp call is not run, as skinDraw() does for skinPersp.
+    bool plainDraw(VU1State &st, uint8_t *vu, void *owner, uint64_t &cycle)
+    {
+        using namespace ps2x::plain;
+        static uint64_t calls = 0u, taken = 0u, sent = 0u, unseen = 0u, vertices = 0u;
+        static auto last = std::chrono::steady_clock::now();
+        ++calls;
+        static thread_local PlainCall pc;
+        if (!plainCovered(st, vu, pc))
+            return false;
+        const Call &call = pc.call;
+        const uint32_t n = call.n;
+        uint8_t *packet = vu + pc.out * 16u;
+        packetTag(call, packet);
+        if (call.s.vi12 == 608u) // this path writes the tag's yzw into both buffers
+            std::memcpy(vu + pc.other * 16u + 4u, packet + 4u, 12u);
+        vertexRange(vu + pc.top * 16u, call, n - 4u, 4u, packet + 16u + 48u * (n - 4u));
+        ps2x::skin::Pending pending{vu, &call, n, pc.out, static_cast<uint32_t>(recordSize(call)),
+                                    [](const void *p, uint8_t *at)
+                                    {
+                                        const auto &q = *static_cast<const ps2x::skin::Pending *>(p);
+                                        writeRecord(q.vu, q.top, *static_cast<const Call *>(q.call), at);
+                                    },
+                                    nullptr,
+                                    [](const ps2x::skin::Pending &p, uint8_t *loops)
+                                    { vertexRange(p.vu + p.top * 16u, *static_cast<const Call *>(p.call), 0u, p.n, loops); }};
+        pending.top = pc.top;
+        pending.plain = true;
+        ps2x::skin::g_pending = &pending;
+        s_kickPath1(owner, pc.out);
+        ps2x::skin::g_pending = nullptr;
+        if (!pending.used && unseen++ < 10u)
+            std::fprintf(stderr, "[gpuplain] the GS front end did not see the packet\n");
+        ++taken;
+        sent += pending.sent;
+        vertices += n;
+        if (pc.fresh)
+        {
+            const V4 r[5] = {call.s.r28, call.s.r29, call.s.r30, call.s.r31, call.s.r2};
+            const int regs[5] = {28, 29, 30, 31, 2};
+            for (int k = 0; k < 5; ++k)
+                std::memcpy(st.vf[regs[k]], &r[k], 16u);
+            st.vi[13] = 552;
+            st.vi[14] = 764;
+        }
+        std::swap(st.vi[13], st.vi[14]);
+        st.vi[12] = static_cast<int32_t>(call.s.vi12);
+        st.vi[15] = 39;
+        st.pc = 0x2aa8u;
+        cycle += 40u * n + 40u; // what the program takes, roughly
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last > std::chrono::seconds(5))
+        {
+            last = now;
+            std::fprintf(stderr, "[gpuplain] plainPersp calls %llu: skipped %llu (%llu sent to the GS thread, %.1f vertices each)\n",
+                         (unsigned long long)calls, (unsigned long long)taken, (unsigned long long)sent,
+                         taken ? double(vertices) / taken : 0.0);
         }
         return true;
     }
@@ -2109,6 +2214,37 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                 m_state.cycles = m_cycle;
                 return;
             }
+            // PS2X_PLAIN_REFCHECK=1 / PS2X_GPU_PLAIN (default on): the same for plainPersp (gs/gs_plain.h, plainDraw()).
+            static const bool plainRef = std::getenv("PS2X_PLAIN_REFCHECK") && std::getenv("PS2X_PLAIN_REFCHECK")[0] == '1';
+            static const bool gpuPlain = [] { const char *e = std::getenv("PS2X_GPU_PLAIN"); return !e || e[0] != '0'; }();
+            const bool isPlain = (gpuPlain || plainRef) && (m_state.pc == 0u || m_state.pc == 0x2aa8u) &&
+                                 std::strcmp(program->name, "plainPersp") == 0;
+            if (isPlain && gpuPlain && !plainRef && !verify && !(captureDir && *captureDir) &&
+                plainDraw(m_state, vuData, this, m_cycle))
+            {
+                _mm_setcsr(control);
+                resetScheduler();
+                m_state.cycles = m_cycle;
+                return;
+            }
+            static uint64_t plainCalls = 0u, plainChecked = 0u, plainBad = 0u;
+            static std::vector<uint8_t> plainPkt;
+            uint32_t plainOut = ~0u, plainOther = 0u;
+            if (plainRef && isPlain)
+            {
+                ++plainCalls;
+                static std::vector<uint8_t> mem;
+                mem.assign(vuData, vuData + dataSize);
+                PlainCall pc;
+                if (plainCovered(m_state, mem.data(), pc))
+                {
+                    plainOut = pc.out;
+                    plainOther = pc.other;
+                    plainPkt.resize(16u + 48u * pc.call.n);
+                    ps2x::plain::packetTag(pc.call, plainPkt.data());
+                    ps2x::plain::vertexRange(mem.data() + pc.top * 16u, pc.call, 0u, pc.call.n, plainPkt.data() + 16u);
+                }
+            }
             static uint64_t refCovered = 0u, refBad = 0u, refCalls = 0u, refClip = 0u;
             static std::vector<uint8_t> refMem, refPkt;
             bool refRun = false;
@@ -2149,6 +2285,32 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                 skinVerts += before.itop;
                 skinCycles += ranCycles;
                 ++skinCallsTimed;
+            }
+            if (plainOut != ~0u)
+            {
+                ++plainChecked;
+                const uint32_t n = static_cast<uint32_t>((plainPkt.size() - 16u) / 48u);
+                uint32_t wrong = 0u;
+                for (uint32_t q = 0; q < 1u + 3u * n; ++q)
+                    for (uint32_t l = 0; l < 16u; l += 4u)
+                        if ((q % 3u != 1u || l != 12u) && // ST.w is not written
+                            std::memcmp(vuData + ((plainOut + q) & 0x3FFu) * 16u + l, plainPkt.data() + q * 16u + l, 4u) != 0)
+                            ++wrong;
+                const uint32_t vi13 = static_cast<uint32_t>(m_state.vi[13]) & 0x3FFu;
+                if ((wrong || vi13 != plainOut || m_state.pc != 0x2aa8u || ps2x::vu1::autoBailed) && plainBad++ < 10u)
+                    std::fprintf(stderr, "[plainref] mismatch: %u words of %u vertices (pc 0x%x -> 0x%x, vi13 %u, out %u)\n", wrong, n,
+                                 before.pc, m_state.pc, vi13, plainOut);
+                (void)plainOther;
+            }
+            if (plainRef && isPlain)
+            {
+                static auto last = std::chrono::steady_clock::now();
+                if (std::chrono::steady_clock::now() - last > std::chrono::seconds(5))
+                {
+                    last = std::chrono::steady_clock::now();
+                    std::fprintf(stderr, "[plainref] plainPersp calls %llu covered %llu bad %llu\n", (unsigned long long)plainCalls,
+                                 (unsigned long long)plainChecked, (unsigned long long)plainBad);
+                }
             }
             if (refRun)
             {

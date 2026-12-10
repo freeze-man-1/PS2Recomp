@@ -60,8 +60,10 @@ public:
     void SubmitTriangles(const GSDrawState &state, const GSVertex *vertices, uint32_t count) override;
     bool SubmitPacked(const GSDrawState &state, const GSPackedState &start, const uint8_t *data, const uint8_t *regs,
                       uint32_t nreg, uint32_t nloop) override;
-    // A skinPersp call (src/lib/gs/gs_skin.h record) the GS thread turns into the PACKED loop SubmitPacked() would take.
-    bool SubmitSkinned(const GSDrawState &state, const GSPackedState &start, const uint8_t *record, uint32_t bytes, uint32_t nloop);
+    // A skinPersp or plainPersp call (src/lib/gs/gs_skin.h, gs_plain.h records) the GS thread turns into the PACKED loop
+    // SubmitPacked() would take. write(source, at) writes the record's `bytes` straight into the GS ring.
+    bool SubmitSkinned(const GSDrawState &state, const GSPackedState &start, uint32_t bytes, void (*write)(const void *, uint8_t *),
+                       const void *source, uint32_t nloop, bool plain);
     // GPU thread: a run of `count` triangles (3 GSVertex each) under batch.state, recorded under one lock.
     void SubmitRun(GSPrimitiveBatch &batch, const uint8_t *vertices, uint32_t count);
     // GS thread, PS2X_GPU_SKIN_SHADER: records `first` (the strip's first triangle, decoded on the CPU) and then the

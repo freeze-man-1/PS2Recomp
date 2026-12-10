@@ -3,7 +3,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <algorithm>
 #include <array>
+#include <iterator>
+#include <memory>
 #include <functional>
 #include <vector>
 #include <unordered_map>
@@ -251,6 +254,65 @@ struct DMARegisters
 };
 static_assert(sizeof(DMARegisters) == (7u * sizeof(uint32_t)), "DMARegisters layout changed unexpectedly");
 
+// The EE's hardware registers by address, used like the std::unordered_map it replaced: operator[] creates a register
+// (0), find() gives its slot or end() (nullptr) when it was never written, so "absent" still means what it did (D_CTRL).
+// 0x10000000..0x1000FFFF (DMA, VIF, GIF, timers, INTC: tens of thousands of writes a second in battle) live in a flat
+// array, the rest (GS privileged registers, unaligned addresses) in a map. A slot never moves until clear() or assign().
+class IoRegisterFile
+{
+public:
+    struct Slot
+    {
+        uint32_t first;  // address
+        uint32_t second; // value
+    };
+
+    IoRegisterFile() : m_slots(new Slot[kCount]) { clear(); }
+    IoRegisterFile(const IoRegisterFile &) = delete;
+    IoRegisterFile &operator=(const IoRegisterFile &) = delete;
+
+    uint32_t &operator[](uint32_t address)
+    {
+        if (const uint32_t i = address - kBase; i < kBytes && (address & 3u) == 0u)
+        {
+            Slot &s = m_slots[i >> 2];
+            if (!present(i >> 2))
+            {
+                m_present[i >> 8] |= 1ull << ((i >> 2) & 63u);
+                s = {address, 0u};
+            }
+            return s.second;
+        }
+        Slot &s = m_other[address];
+        s.first = address;
+        return s.second;
+    }
+    Slot *find(uint32_t address)
+    {
+        if (const uint32_t i = address - kBase; i < kBytes && (address & 3u) == 0u)
+            return present(i >> 2) ? &m_slots[i >> 2] : nullptr;
+        const auto it = m_other.find(address);
+        return it == m_other.end() ? nullptr : &it->second;
+    }
+    static constexpr Slot *end() { return nullptr; }
+    size_t count(uint32_t address) { return find(address) ? 1u : 0u; }
+    void clear()
+    {
+        std::fill(std::begin(m_present), std::end(m_present), 0ull);
+        m_other.clear();
+    }
+    // Save states: every register that exists, and back.
+    std::unordered_map<uint32_t, uint32_t> toMap() const;
+    void assign(const std::unordered_map<uint32_t, uint32_t> &registers);
+
+private:
+    static constexpr uint32_t kBase = 0x10000000u, kBytes = 0x10000u, kCount = kBytes / 4u;
+    bool present(uint32_t word) const { return (m_present[word >> 6] >> (word & 63u)) & 1u; }
+    std::unique_ptr<Slot[]> m_slots;
+    uint64_t m_present[kCount / 64u];
+    std::unordered_map<uint32_t, Slot> m_other;
+};
+
 struct JumpTable
 {
     uint32_t address = 0;          // Base address of the jump table
@@ -389,7 +451,7 @@ public:
     std::atomic<uint64_t> m_vu0CodeGeneration{0};
     std::atomic<uint64_t> m_vu1CodeGeneration{0};
     // I/O registers
-    std::unordered_map<uint32_t, uint32_t> m_ioRegisters;
+    IoRegisterFile m_ioRegisters;
 
     // Registers
     GSRegisters gs_regs;

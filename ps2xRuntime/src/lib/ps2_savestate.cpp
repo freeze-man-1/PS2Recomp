@@ -668,7 +668,7 @@ struct PS2SaveStateAccess
         w.bytes(m.m_vu0Data, PS2_VU0_DATA_SIZE);
         w.bytes(m.m_vu1Code, PS2_VU1_CODE_SIZE);
         w.bytes(m.m_vu1Data, PS2_VU1_DATA_SIZE);
-        savePodMap(w, m.m_ioRegisters);
+        savePodMap(w, m.m_ioRegisters.toMap());
         saveGsRegs(w, m.gs_regs);
         w.pod(m.vif0_regs);
         w.pod(m.vif1_regs);
@@ -711,7 +711,7 @@ struct PS2SaveStateAccess
         r.bytes(m.m_vu1Data, PS2_VU1_DATA_SIZE);
         m.markVU0CodeModified();
         m.markVU1CodeModified();
-        m.m_ioRegisters = loadPodMap<std::unordered_map<uint32_t, uint32_t>>(r);
+        m.m_ioRegisters.assign(loadPodMap<std::unordered_map<uint32_t, uint32_t>>(r));
         m.ioRegistersReplaced();
         loadGsRegs(r, m.gs_regs);
         r.pod(m.vif0_regs);
