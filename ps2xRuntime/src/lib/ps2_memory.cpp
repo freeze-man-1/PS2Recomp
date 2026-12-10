@@ -494,6 +494,12 @@ void PS2Memory::flushEeTimers() noexcept
     m_eeTimerDeadline = 0u; // the caller may change a timer: work it out again at the next step
 }
 
+namespace ps2x::timing
+{
+    void (*eeTimerSync)(void *) = nullptr; // EeScheduler under host timing
+    void *eeTimerSyncContext = nullptr;
+}
+
 uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
 {
     if (eeCycles == 0u)
@@ -1272,6 +1278,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
     {
+        if (ps2x::timing::eeTimerSync)
+            ps2x::timing::eeTimerSync(ps2x::timing::eeTimerSyncContext);
         flushEeTimers();
         EeTimer &timer = m_eeTimers[timerIndex];
         switch (timerOffset)
@@ -2616,6 +2624,8 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
     {
+        if (ps2x::timing::eeTimerSync)
+            ps2x::timing::eeTimerSync(ps2x::timing::eeTimerSyncContext);
         flushEeTimers();
         const EeTimer &timer = m_eeTimers[timerIndex];
         switch (timerOffset)

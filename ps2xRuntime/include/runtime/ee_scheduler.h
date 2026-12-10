@@ -267,6 +267,8 @@ public:
     static constexpr uint32_t kGeneratedCheckpointCycles = 32u;
     static constexpr uint32_t kGuestDispatchCycles = 8u;
     static constexpr uint64_t kDefaultTimeSliceCycles = 65536ull;
+    // Host timing: a safe point charged at least this much is an idle-loop pass (tools/patch_idle_loops.py).
+    static constexpr uint32_t kIdleHintCycles = 16384u;
 
     explicit EeScheduler(PS2Runtime &runtime);
     ~EeScheduler();
@@ -281,6 +283,15 @@ public:
     [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
     void accountCycles(uint32_t cycles) noexcept;
     [[nodiscard]] bool isExecutingGuest() const noexcept;
+
+    // Host timing (the default in the game runner, PS2X_TIMING=host|cycles): guest time follows the host clock, as
+    // in a native port. Generated code then only checks a flag at its safe points; a clock thread flags vertical
+    // blanks, alarms and EE timer interrupts when they fall due. Deterministic runs (movies, PS2X_DETERMINISTIC)
+    // always count cycles, so they replay exactly.
+    static void setHostTimingDefault(bool on) noexcept;
+    [[nodiscard]] bool hostTiming() const noexcept { return m_hostTiming; }
+    // Host timing: bring the guest clock, the EE timers and the IOP up to the host clock (executor only).
+    void syncHostTime() noexcept;
 
     // Kernel object API. All calls except postEvent/requestStop execute on the
     // EE executor and therefore need no host synchronization.
@@ -394,6 +405,11 @@ private:
     void updateNextDeadline();
     [[nodiscard]] bool hasReadyAtOrAbovePriority(int priority) const;
     void renewTimeSlice();
+    void clockThreadMain();
+    void idleUntilNextEvent();
+    void startClockThread();
+    void stopClockThread();
+    [[nodiscard]] bool hostEventDueLocked(std::chrono::steady_clock::time_point now) const;
     void copyMainContextToRuntime();
     void publishDebugContext(const R5900Context &context);
     void publishIdleDebugContext();
@@ -434,6 +450,16 @@ private:
     std::atomic<bool> m_stopRequested{false};
     std::atomic<bool> m_checkpointPending{false};
     uint32_t m_debugPublishCountdown = 0u;
+
+    // Host timing (see setHostTimingDefault).
+    bool m_hostTiming = false;
+    std::chrono::steady_clock::time_point m_syncHost{};
+    uint64_t m_syncRemainderNs = 0u; // guest nanoseconds x clock not yet a whole cycle
+    uint64_t m_sliceUsed = 0u;       // cycles charged at safe points since the time slice began
+    std::atomic<int64_t> m_timerHostDeadlineNs{INT64_MAX}; // next EE timer interrupt, steady_clock ns
+    std::thread m_clockThread;
+    std::condition_variable m_clockCv;
+    bool m_clockStop = false; // under m_eventMutex
 
     mutable std::mutex m_eventMutex;
     std::condition_variable m_eventCv;

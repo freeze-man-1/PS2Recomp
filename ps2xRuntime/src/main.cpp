@@ -230,6 +230,9 @@ int main(int argc, char *argv[])
     redirectStdioToLogFile();
 #endif
     setupTerminateLogger();
+    // Guest time follows the host clock, as in a native port (PS2X_TIMING=cycles counts cycles instead; deterministic
+    // runs always do).
+    EeScheduler::setHostTimingDefault(true);
 
     try
     {

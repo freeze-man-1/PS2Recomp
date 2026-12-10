@@ -471,6 +471,9 @@ struct PS2SaveStateAccess
         ee.m_pendingEeTimerInterrupts = timerIrqs;
         ee.m_eeCycle = eeCycle;
         ee.m_sliceEndCycle = sliceEnd;
+        ee.m_syncHost = std::chrono::steady_clock::now(); // host timing: guest time carries on from here
+        ee.m_syncRemainderNs = 0u;
+        ee.m_sliceUsed = 0u;
         ee.m_invocationSequence = invocationSeq;
         ee.m_vsyncTick = vsyncTick;
         ee.m_vsyncFlagAddress = vsyncFlag;
