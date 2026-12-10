@@ -41,7 +41,9 @@ namespace ps2x::vu1thread
 
     struct Item
     {
-        uint8_t kind = 0u; // 0: GIF PATH3 packet bytes, 1: VIF1 data, 2: calls[offset], 3: display write calls[offset]
+        // 0: GIF PATH3 packet bytes, 1: VIF1 data, 2: calls[offset], 3: display write calls[offset],
+        // 4: GIF PATH3 packet in owned[offset]
+        uint8_t kind = 0u;
         uint32_t offset = 0u;
         uint32_t size = 0u;
     };
@@ -69,12 +71,29 @@ namespace ps2x::vu1thread
         std::vector<uint8_t, NoInitAllocator<uint8_t>> bytes;
         std::vector<Item> items;
         std::vector<std::function<void()>> calls;
+        // GIF chains in buffers of their own: one sent while PATH3 is masked becomes the masked queue by a swap
+        // (ps2x::vu1thread::queueMaskedPath3) instead of a copy. Slots keep their capacity; mutable as run() swaps them.
+        mutable std::vector<std::vector<uint8_t>> owned;
+        size_t ownedUsed = 0u;
+        size_t ownedBytes = 0u;
         void add(uint8_t kind, const uint8_t *data, uint32_t size);
+        // A cleared owned buffer for a new kind-4 item; its index is ownedUsed - 1.
+        std::vector<uint8_t> &takeOwned()
+        {
+            if (ownedUsed == owned.size())
+                owned.emplace_back();
+            std::vector<uint8_t> &buf = owned[ownedUsed++];
+            buf.clear();
+            return buf;
+        }
+        size_t queuedSize() const { return bytes.size() + ownedBytes; }
         void clear()
         {
             bytes.clear();
             items.clear();
             calls.clear();
+            ownedUsed = 0u;
+            ownedBytes = 0u;
         }
     };
 
@@ -93,6 +112,10 @@ namespace ps2x::vu1thread
     };
     // Follows `size` bytes of VIF1 data exactly as PS2Memory::processVIF1Segments() reads them (ps2_vif1_interpreter.cpp).
     void walkVif1(Vif1Walk &walk, const uint8_t *data, uint32_t size);
+
+    // VU1 thread, ps2_memory.cpp: when PATH3 is masked and nothing waits in its queue, `packet` becomes the queue (swapped,
+    // not copied; `packet` gets the old queue's storage) and true is returned; otherwise nothing changes.
+    bool queueMaskedPath3(PS2Memory &memory, std::vector<uint8_t> &packet);
 
     // Whether transfers go to the thread (decided once from the environment).
     bool enabled();

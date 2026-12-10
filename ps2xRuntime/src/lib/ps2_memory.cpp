@@ -1851,6 +1851,22 @@ namespace
         size_t total = 0u;
         for (const PS2Memory::VifSegment &seg : segs)
             total += seg.size;
+        if (kind == 0u && total >= 4096u)
+        {
+            // A GIF chain (texture uploads, ~1.6 MB twice a frame in battle) mostly arrives while PATH3 is masked and
+            // waits in the masked queue over later batches: in a buffer of its own it becomes that queue by a swap.
+            std::vector<uint8_t> &buf = batch.takeOwned();
+            buf.reserve(total);
+            for (const PS2Memory::VifSegment &seg : segs)
+                buf.insert(buf.end(), seg.data, seg.data + seg.size);
+            ps2x::vu1thread::Item item;
+            item.kind = 4u;
+            item.offset = static_cast<uint32_t>(batch.ownedUsed - 1u);
+            item.size = static_cast<uint32_t>(total);
+            batch.ownedBytes += total;
+            batch.items.push_back(item);
+            return;
+        }
         ps2x::vu1thread::Item item;
         item.kind = kind;
         item.offset = static_cast<uint32_t>(batch.bytes.size());
@@ -1941,7 +1957,19 @@ void PS2Memory::processPendingTransfers()
         {
             m_seenGifCopy = true;
             m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
-            if (batch)
+            if (batch && p.chainData.size() >= 4096u)
+            {
+                // The chain's own buffer goes into the batch (see appendSegments); the slot's old one back to the pool.
+                std::vector<uint8_t> &buf = batch->takeOwned();
+                buf.swap(p.chainData);
+                ps2x::vu1thread::Item item;
+                item.kind = 4u;
+                item.offset = static_cast<uint32_t>(batch->ownedUsed - 1u);
+                item.size = static_cast<uint32_t>(buf.size());
+                batch->ownedBytes += buf.size();
+                batch->items.push_back(item);
+            }
+            else if (batch)
                 batch->add(0u, p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
             else if (m_path3Masked && m_path3MaskedFifo.empty() && p.chainData.size() >= 16u)
                 m_path3MaskedFifo.swap(p.chainData); // the whole chain waits: take its buffer
@@ -2202,6 +2230,16 @@ std::vector<uint32_t> PS2Memory::consumeCompletedDmacCauses()
     std::vector<uint32_t> causes;
     causes.swap(m_completedDmacCauses);
     return causes;
+}
+
+bool ps2x::vu1thread::queueMaskedPath3(PS2Memory &memory, std::vector<uint8_t> &packet)
+{
+    // As submitGifPacket() with PATH3 masked: the packet goes to the end of the queue, here an empty one.
+    if (!memory.m_path3Masked || packet.size() < 16u || memory.m_path3MaskedFifo.size() > g_path3FifoHead)
+        return false;
+    memory.m_path3MaskedFifo.swap(packet);
+    g_path3FifoHead = 0u;
+    return true;
 }
 
 void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)

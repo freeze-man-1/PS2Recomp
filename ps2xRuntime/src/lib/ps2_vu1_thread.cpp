@@ -163,7 +163,7 @@ namespace ps2x::vu1thread
                 }
 
                 lock.lock();
-                s.queuedBytes -= job.batch->bytes.size();
+                s.queuedBytes -= job.batch->queuedSize();
                 job.batch->clear();
                 s.spare.push_back(job.batch);
                 s.completed.fetch_add(1u, std::memory_order_release);
@@ -398,7 +398,7 @@ namespace ps2x::vu1thread
             release(batch);
             return;
         }
-        const size_t bytes = batch->bytes.size();
+        const size_t bytes = batch->queuedSize();
         bool full = false;
         {
             std::lock_guard<std::mutex> lock(s.mutex);
@@ -443,6 +443,12 @@ namespace ps2x::vu1thread
             applyPendingDisplay(); // anything else: the display writes before it are complete
             if (item.kind == 0u)
                 memory.submitGifPacket(GifPathId::Path3, base + item.offset, item.size, false);
+            else if (item.kind == 4u)
+            {
+                std::vector<uint8_t> &packet = batch.owned[item.offset];
+                if (!queueMaskedPath3(memory, packet))
+                    memory.submitGifPacket(GifPathId::Path3, packet.data(), static_cast<uint32_t>(packet.size()), false);
+            }
             else if (item.kind == 2u)
                 batch.calls[item.offset]();
             else
