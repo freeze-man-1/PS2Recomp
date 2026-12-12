@@ -11,7 +11,9 @@
 #include "runtime/gs/gs_widescreen.h"
 #include "ps2_host_backend.h"
 #include "host_sdl3_internal.h"
+#include "host_sdl3_touch.h"
 #include "runtime/ps2_savestate.h"
+#include "runtime/ps2_settings.h"
 
 #include <SDL3/SDL.h>
 #include "runtime/ps2_gl.h"
@@ -411,6 +413,30 @@ namespace ps2x::host
                 slot.buttons.store(buttons, std::memory_order_relaxed);
                 slot.present.store(true, std::memory_order_relaxed);
             }
+
+            // Touch controls (host_sdl3_touch.h) play as the first pad, alongside a real one there.
+            bool anyPad = false;
+            for (const PadSlot &slot : g_pads)
+                anyPad = anyPad || slot.pad != nullptr;
+            uint32_t touchButtons = 0u;
+            float touchAxes[4] = {};
+            PadSlot &first = g_pads[0];
+            if (sdl3::touch::padState(g_inputBlocked, anyPad, touchButtons, touchAxes))
+            {
+                first.buttons.store(first.buttons.load(std::memory_order_relaxed) | touchButtons, std::memory_order_relaxed);
+                for (size_t i = 0; i < 4; ++i)
+                    if (touchAxes[i] != 0.0f || !first.pad)
+                        first.axes[i].store(touchAxes[i], std::memory_order_relaxed);
+                first.present.store(true, std::memory_order_relaxed);
+            }
+            else if (!first.pad)
+            {
+                // No finger on the controls: the keyboard plays (ps2_pad.cpp reads it while no pad is present).
+                first.buttons.store(0u, std::memory_order_relaxed);
+                for (auto &a : first.axes)
+                    a.store(0.0f, std::memory_order_relaxed);
+                first.present.store(false, std::memory_order_relaxed);
+            }
         }
 
         GLuint compileShader(GLenum type, const char *source)
@@ -445,8 +471,10 @@ void main()
     gl_Position = vec4(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0);
 }
 )";
+            // highp: phone GPUs really run mediump at 16 bits, which puts the coordinates up to half a texel off
+            // and drops thin lines of text.
             static const char *kFs = R"(#version 300 es
-precision mediump float;
+precision highp float;
 uniform sampler2D frame;
 in vec2 vUv;
 out vec4 outColor;
@@ -550,7 +578,8 @@ void main()
             int dstW = outW;
             int dstH = outH;
             fitPicture(srcW, srcH, outW, outH, dstW, dstH);
-            glViewport((outW - dstW) / 2, (outH - dstH) / 2, dstW, dstH);
+            // Portrait with the touch controls shown: the picture at the top, the controls in the room below it.
+            glViewport((outW - dstW) / 2, sdl3::touch::pictureAtTop() ? outH - dstH : (outH - dstH) / 2, dstW, dstH);
             const float u0 = static_cast<float>(srcX) / static_cast<float>(texWidth);
             const float v0 = static_cast<float>(srcY) / static_cast<float>(texHeight);
             const float u1 = u0 + srcW / static_cast<float>(texWidth);
@@ -768,9 +797,18 @@ void main()
         {
             windowFlags |= SDL_WINDOW_HIDDEN;
         }
-        g_window = SDL_CreateWindow(config.title, config.width, config.height, windowFlags);
+        // Open at the saved window size rather than resizing once the settings apply: SDL's offscreen driver (and
+        // so window captures without a display) keeps the size a window was created with.
+        int width = config.width, height = config.height;
+        if (const auto &s = ps2x::settings::global(); s.get("display.mode", "windowed") == "windowed")
+        {
+            width = std::max(320, s.getInt("display.window_width", 1280));
+            height = std::max(240, s.getInt("display.window_height", 960));
+        }
+        g_window = SDL_CreateWindow(config.title, width, height, windowFlags);
         if (g_window)
         {
+            sdl3::touch::init(g_window);
             // icon.bmp next to the program, when the game's build put one there.
             if (const char *base = SDL_GetBasePath())
             {
@@ -937,6 +975,7 @@ void main()
             {
                 g_eventHook(&event);
             }
+            sdl3::touch::handleEvent(event);
             switch (event.type)
             {
             case SDL_EVENT_QUIT:
@@ -945,7 +984,8 @@ void main()
                 break;
             case SDL_EVENT_KEY_DOWN:
                 captureEvent(event);
-                if (event.key.scancode == SDL_SCANCODE_F10 && !event.key.repeat)
+                // F10, or a phone's Back button: the options.
+                if ((event.key.scancode == SDL_SCANCODE_F10 || event.key.scancode == SDL_SCANCODE_AC_BACK) && !event.key.repeat)
                     g_optionsHotkey = true;
                 if (event.key.scancode == SDL_SCANCODE_GRAVE && !event.key.repeat)
                     g_fastForwardPressed = true;
@@ -977,6 +1017,24 @@ void main()
             }
         }
         snapshotInput();
+        // The touch controls' extra buttons do what their keys do.
+        if (const uint32_t presses = sdl3::touch::takePresses())
+        {
+            using sdl3::touch::Id;
+            const auto pressed = [&](Id id) { return (presses & (1u << static_cast<uint32_t>(id))) != 0u; };
+            if (pressed(Id::Menu))
+                g_optionsHotkey = true;
+            if (pressed(Id::FastForward))
+                g_fastForwardPressed = true;
+            if (pressed(Id::StateSlot))
+                sdl3::setStateSlot(g_stateSlot % 9 + 1);
+            if (pressed(Id::SaveState) || pressed(Id::LoadState))
+            {
+                SDL_KeyboardEvent key{};
+                key.scancode = pressed(Id::SaveState) ? SDL_SCANCODE_F5 : SDL_SCANCODE_F7;
+                stateKey(key);
+            }
+        }
         pollStateMessage();
     }
 
@@ -1401,8 +1459,21 @@ void main()
     bool fastForwardKeyDown()
     {
         const bool *keys = SDL_GetKeyboardState(nullptr);
-        return keys && keys[SDL_SCANCODE_GRAVE];
+        return (keys && keys[SDL_SCANCODE_GRAVE]) || sdl3::touch::fastForwardHeld();
     }
+
+    namespace sdl3
+    {
+        int stateSlot() { return g_stateSlot; }
+        void setStateSlot(int slot)
+        {
+            g_stateSlot = std::clamp(slot, 1, 9);
+            showStateTitle("");
+        }
+    }
+
+    void noteVideoFrame() { sdl3::touch::noteVideoFrame(); }
+    void setStoryScene(bool on) { sdl3::touch::setStoryScene(on); }
 
     bool fastForwardKeyPressed()
     {

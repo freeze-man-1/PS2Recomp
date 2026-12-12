@@ -303,6 +303,8 @@ namespace ps2x::host
     void setGameInputBlocked(bool) {}
     bool optionsHotkeyPressed() { return false; }
     bool fastForwardKeyDown() { return false; }
+    void noteVideoFrame() {}
+    void setStoryScene(bool) {}
     bool fastForwardKeyPressed() { return false; }
     bool leaveFullscreenPressed() { return false; }
     void showErrorDialog(const char *, const char *) {}

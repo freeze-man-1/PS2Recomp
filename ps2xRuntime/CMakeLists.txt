@@ -55,7 +55,8 @@ set(PS2X_VITA_TITLEID "RANJ00001" CACHE STRING "9-character Vita title id")
 set(PS2X_VITA_VERSION "01.00" CACHE STRING "Vita app version")
 set(PS2X_DEFAULT_BOOT_ELF "" CACHE STRING "Guest ELF path passed directly to main() when argv is unavailable")
 
-if((PS2X_IS_VITA OR PS2X_IS_ANDROID) AND NOT PS2X_HOST_BACKEND STREQUAL "raylib")
+# Android: raylib's NativeActivity, or sdl3 for a game library that SDL's Java glue runs (the SFC Android app).
+if(PS2X_IS_VITA AND NOT PS2X_HOST_BACKEND STREQUAL "raylib")
     message(STATUS "PS2X_HOST_BACKEND=${PS2X_HOST_BACKEND} is desktop-only here; using raylib")
     set(PS2X_HOST_BACKEND "raylib" CACHE STRING "" FORCE)
 endif()
@@ -63,6 +64,19 @@ if(NOT PS2X_HOST_BACKEND MATCHES "^(raylib|sdl3)$")
     message(FATAL_ERROR "PS2X_HOST_BACKEND must be raylib or sdl3 (got '${PS2X_HOST_BACKEND}')")
 endif()
 message(STATUS "PS2X host backend: ${PS2X_HOST_BACKEND}")
+# Android with SDL3: the game is a shared library that uses the app's own libSDL3.so (one SDL in the process: its
+# Java side talks to that copy), so SDL is linked as a shared library there.
+set(PS2X_ANDROID_SDL OFF)
+set(PS2X_SDL3_TARGET SDL3::SDL3-static)
+if(PS2X_IS_ANDROID AND PS2X_HOST_BACKEND STREQUAL "sdl3")
+    set(PS2X_ANDROID_SDL ON)
+    set(PS2X_SDL3_TARGET SDL3::SDL3-shared)
+endif()
+# The desktop debug UI and the player options (ImGui); on Android only with SDL3, where the touch controls need it.
+set(PS2X_DEBUG_UI_PLATFORM ON)
+if(PS2X_IS_VITA OR (PS2X_IS_ANDROID AND NOT PS2X_ANDROID_SDL))
+    set(PS2X_DEBUG_UI_PLATFORM OFF)
+endif()
 
 if(PS2X_IS_VITA)
     if(NOT DEFINED ENV{VITASDK})
@@ -87,8 +101,12 @@ else()
     endif()
 
     if(PS2X_HOST_BACKEND STREQUAL "sdl3")
-        set(SDL_SHARED OFF CACHE BOOL "" FORCE)
-        set(SDL_STATIC ON CACHE BOOL "" FORCE)
+        set(SDL_SHARED ${PS2X_ANDROID_SDL} CACHE BOOL "" FORCE)
+        if(PS2X_ANDROID_SDL)
+            set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+        else()
+            set(SDL_STATIC ON CACHE BOOL "" FORCE)
+        endif()
         set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
         set(SDL_TESTS OFF CACHE BOOL "" FORCE)
         set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -123,7 +141,7 @@ else()
         FetchContent_MakeAvailable(raylib)
     endif()
 
-    if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_ANDROID)
+    if(PS2X_ENABLE_DEBUG_UI AND PS2X_DEBUG_UI_PLATFORM)
         FetchContent_Declare(
             imgui
             GIT_REPOSITORY https://github.com/ocornut/imgui.git
@@ -154,12 +172,13 @@ else()
                 "${PS2X_IMGUI_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp"
                 src/lib/host/host_sdl3_imgui.cpp
                 src/lib/host/host_sdl3_options.cpp
+                src/lib/host/host_sdl3_touch_ui.cpp
             )
             if(NOT WIN32)
                 target_compile_definitions(ps2_host_imgui PRIVATE IMGUI_IMPL_OPENGL_ES3)
             endif() # Windows: ImGui's own loader, with the "#version 300 es" shaders asked for at init
             target_include_directories(ps2_host_imgui PUBLIC "${PS2X_IMGUI_SOURCE_DIR}/backends")
-            target_link_libraries(ps2_host_imgui PUBLIC imgui SDL3::SDL3-static ps2_host_backend ps2_settings)
+            target_link_libraries(ps2_host_imgui PUBLIC imgui ${PS2X_SDL3_TARGET} ps2_host_backend ps2_settings)
         else()
             FetchContent_Declare(
                 rlImGui
@@ -318,7 +337,12 @@ elseif(PS2X_HOST_BACKEND STREQUAL "sdl3")
             target_link_libraries(ps2_host_backend INTERFACE SDL3::SDL3-static)
         else()
             find_library(PS2X_GLESV2_LIBRARY NAMES GLESv2 REQUIRED)
-            target_link_libraries(ps2_host_backend INTERFACE SDL3::SDL3-static ${PS2X_GLESV2_LIBRARY})
+            target_link_libraries(ps2_host_backend INTERFACE ${PS2X_SDL3_TARGET} ${PS2X_GLESV2_LIBRARY})
+            if(PS2X_ANDROID_SDL)
+                # The NDK's libGLESv2 has only ES 2.0's functions; ES 3.x's are in libGLESv3.
+                target_link_libraries(ps2_host_backend INTERFACE GLESv3 log android)
+                target_compile_definitions(ps2_host_backend INTERFACE PS2X_ANDROID_SDL=1)
+            endif()
         endif()
     endif()
 else()
@@ -340,6 +364,18 @@ option(PS2X_ENABLE_FFMPEG "Enable FFmpeg-backed MPEG video decoding" ${PS2X_ENAB
 if(NOT PS2X_ENABLE_FFMPEG)
     message(STATUS "FFmpeg disabled; MPEG video decode falls back to stub frames")
     add_library(ffmpeg INTERFACE)
+elseif(PS2X_IS_ANDROID)
+    # Static libraries from tools/release/build_ffmpeg.py --android (deps/ffmpeg-android), linked into the game library.
+    set(PS2X_FFMPEG_DIR "" CACHE PATH "FFmpeg built for Android (include/, lib/lib*.a)")
+    if(NOT EXISTS "${PS2X_FFMPEG_DIR}/lib/libavcodec.a")
+        message(FATAL_ERROR "PS2X_ENABLE_FFMPEG on Android needs PS2X_FFMPEG_DIR with lib/libavcodec.a (build_ffmpeg.py --android)")
+    endif()
+    add_library(ffmpeg INTERFACE)
+    target_include_directories(ffmpeg INTERFACE "${PS2X_FFMPEG_DIR}/include")
+    target_link_libraries(ffmpeg INTERFACE
+        "${PS2X_FFMPEG_DIR}/lib/libavformat.a" "${PS2X_FFMPEG_DIR}/lib/libavcodec.a"
+        "${PS2X_FFMPEG_DIR}/lib/libswscale.a" "${PS2X_FFMPEG_DIR}/lib/libswresample.a"
+        "${PS2X_FFMPEG_DIR}/lib/libavutil.a" m)
 elseif(WIN32)
     include(ExternalProject)
 
@@ -524,7 +560,7 @@ add_library(ps2_runtime STATIC
 )
 
 if(PS2X_HOST_BACKEND STREQUAL "sdl3")
-    target_sources(ps2_runtime PRIVATE src/lib/host/host_sdl3.cpp src/lib/gs/gs_gpu_backend.cpp
+    target_sources(ps2_runtime PRIVATE src/lib/host/host_sdl3.cpp src/lib/host/host_sdl3_touch.cpp src/lib/gs/gs_gpu_backend.cpp
                                        src/lib/host/ps2_gl_loader.cpp)
     # Private: keeps the recompiled-code target's flags (and its object cache) unchanged.
     target_compile_definitions(ps2_runtime PRIVATE PS2X_HAS_GLES3=1)
@@ -538,7 +574,7 @@ if(PS2X_HOST_BACKEND STREQUAL "sdl3")
 else()
     target_sources(ps2_runtime PRIVATE src/lib/host/host_raylib.cpp)
 endif()
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR PS2X_IS_ANDROID) # Android: __linux__ too, where the runtime calls it
     target_sources(ps2_runtime PRIVATE src/lib/thread_profiler.cpp) # PS2X_PROFILE=1 sampling profiler
 endif()
 
@@ -619,7 +655,7 @@ if(SFC_NATIVE_AUTO_FILES)
             "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime_macros.h"
             "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime.h")
     endif()
-    if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
+    if(PS2X_ENABLE_DEBUG_UI AND PS2X_DEBUG_UI_PLATFORM)
         target_compile_definitions(sfc_native_code PRIVATE PS2X_ENABLE_DEBUG_UI=1)
     endif()
     target_link_libraries(sfc_native_code PRIVATE ps2_runtime)
@@ -641,7 +677,14 @@ if(PS2X_IS_ANDROID)
         ${SFC_NATIVE_OBJECTS}
     )
 
-    target_link_options(ps2EntryRunner PRIVATE "-Wl,--undefined=ANativeActivity_onCreate")
+    if(PS2X_ANDROID_SDL)
+        # SDL's Java glue loads this library and calls SDL_main (src/main.cpp): libsfcgame.so in the game file.
+        set_target_properties(ps2EntryRunner PROPERTIES OUTPUT_NAME "sfcgame")
+        set_source_files_properties(src/main.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE)
+        target_link_options(ps2EntryRunner PRIVATE "-Wl,--no-undefined")
+    else()
+        target_link_options(ps2EntryRunner PRIVATE "-Wl,--undefined=ANativeActivity_onCreate")
+    endif()
 else()
     add_executable(ps2EntryRunner
         ${RUNNER_SRC_FILES}
@@ -735,7 +778,7 @@ target_link_libraries(ps2EntryRunner
 )
 target_compile_options(ps2EntryRunner PRIVATE $<$<CXX_COMPILER_ID:Clang>:-Wno-bitwise-instead-of-logical>) # as above
 
-if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
+if(PS2X_ENABLE_DEBUG_UI AND PS2X_DEBUG_UI_PLATFORM)
     target_sources(ps2EntryRunner PRIVATE
         src/lib/ps2_debug_panel.cpp
     )

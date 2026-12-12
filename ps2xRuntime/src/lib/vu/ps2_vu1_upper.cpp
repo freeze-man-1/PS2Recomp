@@ -14,7 +14,7 @@ namespace
         const double scaled = static_cast<double>(value) * static_cast<double>(scale);
         if (scaled >= static_cast<double>(std::numeric_limits<int32_t>::max()))
             return std::numeric_limits<int32_t>::max();
-        if (scaled <= static_cast<double>(std::numeric_limits<int32_t>::min()))
+        if (!(scaled > static_cast<double>(std::numeric_limits<int32_t>::min()))) // NaN too, as on x86
             return std::numeric_limits<int32_t>::min();
         return static_cast<int32_t>(scaled);
     }

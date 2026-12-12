@@ -55,12 +55,14 @@ namespace ps2x::skin
         std::memcpy(&f, &b, 4u);
         return f;
     }
+    // NaN gives INT32_MIN, as x86's conversion does (a plain cast of NaN is undefined: 0 on ARM, which puts a vertex
+    // at the origin and stretches its triangles across the screen at low camera angles).
     inline int32_t ftoi4(float f)
     {
         const double d = static_cast<double>(f) * 16.0;
-        return d >= 2147483647.0 ? INT32_MAX : d <= -2147483648.0 ? INT32_MIN : static_cast<int32_t>(d);
+        return d >= 2147483647.0 ? INT32_MAX : !(d > -2147483648.0) ? INT32_MIN : static_cast<int32_t>(d);
     }
-    inline int32_t ftoi0(float f) { return f >= 2147483647.0f ? INT32_MAX : f <= -2147483648.0f ? INT32_MIN : static_cast<int32_t>(f); }
+    inline int32_t ftoi0(float f) { return f >= 2147483647.0f ? INT32_MAX : !(f > -2147483648.0f) ? INT32_MIN : static_cast<int32_t>(f); }
 
     struct Setup // registers the setup block leaves; they persist into MSCNT continuations
     {

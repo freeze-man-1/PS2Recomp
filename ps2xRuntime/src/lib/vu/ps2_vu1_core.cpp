@@ -24,7 +24,7 @@
 #include <string>
 #include <unordered_map>
 #include <string>
-#include <xmmintrin.h>
+#include "ps2_simd.h"
 
 namespace
 {

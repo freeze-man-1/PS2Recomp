@@ -37,7 +37,7 @@ static inline bool skinUnwrap(GSVertex *v3, const float *xyw, uint32_t tri)
 }
 
 #if !defined(__EMSCRIPTEN__)
-#include <xmmintrin.h>
+#include "ps2_simd.h"
 #endif
 
 #include "ps2_host_backend.h"
@@ -6607,9 +6607,21 @@ void GSGpuBackend::serviceProducer()
     // The 4 ms flush timer reads the clock on every 8th call only: this runs for every transfer, upload and CLUT load
     // (thousands a second), and a clock read is a call into JavaScript on the web.
     static thread_local uint32_t s_timerCalls = 0u;
+    // PS2X_GS_FLUSH_TIMER: 1 on, 0 off. Off by default on Android: on an Adreno 840 these time-picked flushes scrambled
+    // single 3D frames (noise textures, stretched triangles) while flushes at presents, at the size limit or every Nth
+    // call did not, and the replayed stream drew fine. Without it the frame rate there was the same.
+    static const bool s_flushTimer = []
+    {
+        const char *v = std::getenv("PS2X_GS_FLUSH_TIMER");
+#if defined(__ANDROID__)
+        return v != nullptr && v[0] == '1';
+#else
+        return v == nullptr || v[0] != '0';
+#endif
+    }();
     if (!m_rec->cmds.empty() &&
         (requested || m_rec->cmds.size() > 8192u ||
-         (!m_exactPresents && (++s_timerCalls & 7u) == 0u && nowNs() - h.lastFlushNs > 4000000ull)))
+         (s_flushTimer && !m_exactPresents && (++s_timerCalls & 7u) == 0u && nowNs() - h.lastFlushNs > 4000000ull)))
         flushGpu();
 }
 

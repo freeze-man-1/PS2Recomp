@@ -8,7 +8,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
-#include <immintrin.h>
+#include "ps2_simd.h"
 #include <limits>
 #if defined(__EMSCRIPTEN__)
 #include <wasm_simd128.h>

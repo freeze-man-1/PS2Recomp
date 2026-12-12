@@ -222,21 +222,60 @@ static void redirectStdioToLogFile()
     std::setvbuf(stderr, nullptr, _IONBF, 0);
 }
 
+#if defined(PS2X_ANDROID_SDL)
+// Debug: the GS stream replayer (src/tools/gs_replay.cpp) inside the game library, so a recording replays on the phone.
+#define PS2X_GS_REPLAY_EMBEDDED 1
+#include "tools/gs_catalogue.cpp"
+#include "tools/gs_replay.cpp"
+#endif
+
+#if defined(PS2X_ANDROID_SDL)
+// Android: this is libsfcgame.so, which the app's SDL Java glue loads and runs on its SDL thread (SDLActivity's
+// getMainSharedObject). The app sets PS2X_CONFIG_DIR, PS2X_MC_DIR, PS2X_STATE_DIR and PS2X_LOG_FILE first.
+extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
+#else
 int main(int argc, char *argv[])
+#endif
 {
-#if defined(__ANDROID__)
+#if defined(PS2X_ANDROID_SDL)
+    if (const char *log = std::getenv("PS2X_LOG_FILE"); log && *log)
+        redirectStdioToLogFile();
+    else
+        redirectStdioToLogcat();
+#elif defined(__ANDROID__)
     redirectStdioToLogcat();
 #elif !defined(PLATFORM_VITA)
     redirectStdioToLogFile();
 #endif
     setupTerminateLogger();
+#if defined(PS2X_ANDROID_SDL)
+    // PS2X_GS_REPLAY=<clip> [PS2X_GS_REPLAY_OUT=<dir>] [PS2X_GS_REPLAY_ARGS="--frames 200 ..."]: replay, then quit.
+    if (const char *clip = std::getenv("PS2X_GS_REPLAY"); clip && *clip)
+    {
+        std::vector<std::string> args{"ps2x_gs_replay", clip, "--out"};
+        const char *out = std::getenv("PS2X_GS_REPLAY_OUT");
+        args.push_back(out && *out ? out : ".");
+        if (const char *extra = std::getenv("PS2X_GS_REPLAY_ARGS"))
+        {
+            std::istringstream ss(extra);
+            for (std::string w; ss >> w;)
+                args.push_back(w);
+        }
+        std::vector<char *> av;
+        for (std::string &x : args)
+            av.push_back(x.data());
+        const int rc = ps2xGsReplayMain(static_cast<int>(av.size()), av.data());
+        std::fflush(stdout);
+        return rc;
+    }
+#endif
     // Guest time follows the host clock, as in a native port (PS2X_TIMING=cycles counts cycles instead; deterministic
     // runs always do).
     EeScheduler::setHostTimingDefault(true);
 
     try
     {
-#if !defined(PLATFORM_VITA) && !defined(__ANDROID__)
+#if !defined(PLATFORM_VITA) && (!defined(__ANDROID__) || defined(PS2X_ANDROID_SDL))
         // Settings first: they set the PS2X_* variables the runtime reads while it starts (unless already set).
         ps2x::settings::rememberLaunch(argc, argv);
         ps2x::settings::applyToEnvironment(ps2x::settings::global());

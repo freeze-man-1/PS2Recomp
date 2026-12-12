@@ -28,11 +28,13 @@
 
 #include "ps2_runtime.h"
 
+#if !defined(PS2X_GS_REPLAY_EMBEDDED)
 // The runtime library refers to the generated game's function table; the replay runs no game code, so it is empty.
 extern const uint32_t g_ps2RecompiledFunctionTableBase = 0u;
 extern const uint32_t g_ps2RecompiledFunctionTableEnd = 0u;
 extern const uint32_t g_ps2RecompiledFunctionTableSlotCount = 0u;
 PS2Runtime::RecompiledFunction g_ps2RecompiledFunctionTable[1] = {};
+#endif
 
 namespace ps2x
 {
@@ -115,7 +117,12 @@ namespace
     }
 }
 
+#if defined(PS2X_GS_REPLAY_EMBEDDED)
+// Built into the Android game library (src/main.cpp, debug): PS2X_GS_REPLAY=<clip> starts this instead of the game.
+int ps2xGsReplayMain(int argc, char **argv)
+#else
 int main(int argc, char **argv)
+#endif
 {
     if (argc >= 2 && std::strcmp(argv[1], "compare") == 0)
         return argc == 4 ? compare(argv[2], argv[3]) : usage();

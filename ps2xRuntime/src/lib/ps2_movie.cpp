@@ -14,7 +14,12 @@
 #include <iostream>
 #include <mutex>
 #include <vector>
-#if defined(__linux__) // PS2X_CTL frame control and its write watch use POSIX signals and FIFOs
+// PS2X_CTL frame control and its write watch use POSIX signals and FIFOs, and the watch steps one x86-64 instruction
+// with the trap flag: Linux on x86-64 only.
+#if defined(__linux__) && defined(__x86_64__)
+#define PS2X_MOVIE_CTL 1
+#endif
+#if defined(PS2X_MOVIE_CTL)
 #include <csignal>
 #include <dlfcn.h>
 #include <execinfo.h>
@@ -262,7 +267,7 @@ namespace ps2x::movie
         //   watch ADDR LEN [r]  log every write (r: every read too) into that EE RAM range (see watch:: below); unwatch; hits prints them
         //   go                stop controlling; the game runs free
 
-#if defined(__linux__)
+#if defined(PS2X_MOVIE_CTL)
         // Write watch (ctl "watch ADDR LEN"): the EE RAM pages holding [ADDR, ADDR+LEN) are made read-only. A write
         // there faults; the handler notes the host instruction (its offset in the executable: addr2line -f names the
         // recompiled function, FUN_xxxxxxxx_0x...), lets that one instruction run with the page writable (x86 trap
@@ -537,7 +542,7 @@ namespace ps2x::movie
             c.on = false; // the tool went away
         }
 #else
-        void serveControl(PS2Runtime &, uint64_t) {} // PS2X_CTL is Linux-only
+        void serveControl(PS2Runtime &, uint64_t) {} // PS2X_CTL is Linux x86-64 only
 #endif
     }
 
@@ -549,7 +554,7 @@ namespace ps2x::movie
             onVBlankLocked(runtime, tick, eeCycle);
         }
         serveControl(runtime, tick);
-#if defined(__linux__)
+#if defined(PS2X_MOVIE_CTL)
         Control &c = control();
         if (c.on && c.override)
             apply(c.pad);

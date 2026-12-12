@@ -6,8 +6,10 @@
 #include "runtime/ps2_options_ui.h"
 #include "runtime/ps2_pacing.h"
 #include "runtime/ps2_settings.h"
+#include "runtime/ps2_savestate.h"
 #include "ps2_host_backend.h"
 #include "host_sdl3_internal.h"
+#include "host_sdl3_touch.h"
 
 #include "imgui.h"
 
@@ -17,6 +19,7 @@
 #endif
 
 #include <algorithm>
+#include <filesystem>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -485,6 +488,8 @@ namespace ps2x::options
             ImGui::PopID();
         }
 
+        void syncVisibility(); // below: input blocking and saving when the overlay opens or closes
+
         void drawControls(Settings &s)
         {
             host::sdl3::Capture c;
@@ -532,6 +537,17 @@ namespace ps2x::options
                         ImGui::EndTable();
                     }
                     ImGui::TextDisabled("Also fixed: Space = Cross, Escape = Circle, keypad 0 = Square, keypad 1 = Triangle.");
+                    ImGui::EndTabItem();
+                }
+                if (ImGui::BeginTabItem("Touch"))
+                {
+                    if (host::sdl3::touchui::drawSettings(s))
+                        g_dirty = true;
+                    if (host::sdl3::touch::editing())
+                    {
+                        g_visible = false; // the editor takes the screen; Done returns to the game
+                        syncVisibility();
+                    }
                     ImGui::EndTabItem();
                 }
                 if (ImGui::BeginTabItem("Controller"))
@@ -595,7 +611,71 @@ namespace ps2x::options
             ImGui::TextWrapped("Settings: %s", settings::settingsPath().string().c_str());
             const std::string disc = s.get("game.disc_dir");
             ImGui::TextWrapped("Game files: %s", disc.empty() ? "(given on the command line)" : disc.c_str());
-            ImGui::TextDisabled("F5 saves a state, F7 loads it, F6 picks the slot.");
+        }
+
+        // Save states for players without F5-F7 (phones): the slot, and Save / Load.
+        void drawStates()
+        {
+            ImGui::SeparatorText("Save states");
+            int slot = host::sdl3::stateSlot();
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
+            if (ImGui::SliderInt("Slot", &slot, 1, 9))
+                host::sdl3::setStateSlot(slot);
+            ImGui::SameLine();
+            const bool exists = std::filesystem::exists(ps2x::savestate::slotPath(slot));
+            if (ImGui::Button("Save"))
+            {
+                ps2x::savestate::requestSave(ps2x::savestate::slotPath(slot));
+                g_visible = false; // back to the game: the state is taken there
+                syncVisibility();
+            }
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!exists);
+            if (ImGui::Button("Load"))
+            {
+                ps2x::savestate::requestLoad(ps2x::savestate::slotPath(slot));
+                g_visible = false;
+                syncVisibility();
+            }
+            ImGui::EndDisabled();
+            ImGui::TextDisabled(exists ? "Slot %d holds a state." : "Slot %d is empty.", slot);
+            ImGui::TextDisabled("Keys: F5 saves, F7 loads, F6 picks the slot. Touch: show the save, load and slot\n"
+                                "buttons in Controls > Touch > Edit layout.");
+        }
+
+        // The last save or load result, shown for a few seconds (phones have no window title to show it in).
+        uint64_t g_stateSerial = 0u, g_stateShownUntilNs = 0u;
+        std::string g_stateText;
+
+        bool stateMessageActive()
+        {
+            const uint64_t serial = ps2x::savestate::messageSerial();
+            const uint64_t now = SDL_GetTicksNS();
+            if (serial != g_stateSerial)
+            {
+                const bool first = g_stateSerial == 0u && g_stateText.empty() && serial != 0u && now < 5'000'000'000ull;
+                g_stateSerial = serial;
+                g_stateText = ps2x::savestate::message();
+                if (!first && !g_stateText.empty())
+                    g_stateShownUntilNs = now + 3'000'000'000ull;
+            }
+            return now < g_stateShownUntilNs;
+        }
+
+        void drawStateMessage()
+        {
+            const ImGuiViewport *vp = ImGui::GetMainViewport();
+            const float scale = std::clamp(std::min(vp->Size.x, vp->Size.y) / 720.0f, 1.0f, 3.0f);
+            ImGui::PushFont(nullptr, 18.0f * scale);
+            ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + 12.0f * scale), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+            ImGui::SetNextWindowBgAlpha(0.7f);
+            const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+                                           ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
+                                           ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoMove;
+            if (ImGui::Begin("##statemessage", nullptr, flags))
+                ImGui::Text("Slot %d: %s", host::sdl3::stateSlot(), g_stateText.c_str());
+            ImGui::End();
+            ImGui::PopFont();
         }
 
         void save()
@@ -990,6 +1070,9 @@ namespace ps2x::options
             save();
         }
         syncVisibility();
+        // The touch layout editor keeps the game's input off while controls are being moved.
+        if (host::sdl3::touch::editing())
+            host::setGameInputBlocked(true);
         updateFastForward();
 #if defined(__EMSCRIPTEN__)
         // Web: the frame rate is page text (index.html, #fps). Drawing it with ImGui costs about twenty synchronous
@@ -1014,20 +1097,36 @@ namespace ps2x::options
                                          g_rate.valid ? g_rate.fps : -1.0f, g_rate.speed);
             }
         }
-        return g_visible || g_fastForwardActive;
+        return g_visible || g_fastForwardActive || host::sdl3::touch::visible() || stateMessageActive();
 #else
-        return g_visible || showFps() || g_fastForwardActive;
+        return g_visible || showFps() || g_fastForwardActive || host::sdl3::touch::visible() || stateMessageActive();
 #endif
     }
 
     void draw()
     {
+        // Touch controls: under the game's own overlays, hidden while the options are open.
+        if (host::sdl3::touch::editing())
+        {
+            host::sdl3::touchui::draw();
+            if (host::sdl3::touchui::drawEditor())
+            {
+                host::sdl3::touch::setEditing(false);
+                host::setGameInputBlocked(g_visible);
+                g_dirty = true;
+                save();
+            }
+        }
+        else if (!g_visible)
+            host::sdl3::touchui::draw();
 #if !defined(__EMSCRIPTEN__)
         if (showFps())
             drawFrameRate();
 #endif
         if (g_fastForwardActive)
             drawFastForward();
+        if (stateMessageActive())
+            drawStateMessage();
         if (!g_visible)
             return;
         Settings &s = settings::global();
@@ -1060,6 +1159,7 @@ namespace ps2x::options
                 if (ImGui::BeginTabItem("Game"))
                 {
                     drawGame(s);
+                    drawStates();
                     ImGui::EndTabItem();
                 }
                 if (ImGui::BeginTabItem("Performance"))

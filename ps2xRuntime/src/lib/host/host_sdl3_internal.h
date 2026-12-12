@@ -34,6 +34,9 @@ namespace ps2x::host::sdl3
     // and notes that the overlay drew this frame.
     void prepareOverlayOnlyTarget();
 #endif
+    // The save-state slot F5/F7 use (1-9), shared with the options and the touch controls.
+    int stateSlot();
+    void setStateSlot(int slot);
     void armCapture();
     void cancelCapture();
     bool takeCapture(Capture &out);

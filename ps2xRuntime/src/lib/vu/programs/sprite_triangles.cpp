@@ -11,7 +11,7 @@
 #include <cfenv>
 #include <cmath>
 #include <cstring>
-#include <immintrin.h>
+#include "ps2_simd.h"
 #include <limits>
 
 namespace ps2x::vu1

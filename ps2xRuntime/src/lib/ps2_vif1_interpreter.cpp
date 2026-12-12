@@ -135,7 +135,12 @@ namespace
             if constexpr (C == 1u || C == 4u)
                 _mm_storeu_si128(dst, v);
             else // lanes the format does not carry keep VU memory
+#if defined(__AVX2__)
                 _mm_storeu_si128(dst, _mm_blend_epi32(_mm_loadu_si128(dst), v, C == 2u ? 0x3 : 0x7));
+#else // SSE4.1 (ARM through sse2neon)
+                _mm_storeu_si128(dst, _mm_castps_si128(_mm_blend_ps(_mm_castsi128_ps(_mm_loadu_si128(dst)),
+                                                                    _mm_castsi128_ps(v), C == 2u ? 0x3 : 0x7)));
+#endif
             ++addr;
             if (++inCycle == wl)
             {

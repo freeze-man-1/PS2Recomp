@@ -30,6 +30,8 @@ namespace ps2x::host
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
         ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+        // No imgui.ini in the current folder (unwritable on a phone; the overlays keep no window state).
+        ImGui::GetIO().IniFilename = nullptr;
         ImGui::StyleColorsDark();
         if (!ImGui_ImplSDL3_InitForOpenGL(sdl3::window(), sdl3::glContext()) ||
             !ImGui_ImplOpenGL3_Init("#version 300 es"))

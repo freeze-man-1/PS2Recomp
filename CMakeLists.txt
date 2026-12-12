@@ -50,21 +50,19 @@ if((CMAKE_C_COMPILER MATCHES "arm-vita-eabi") OR
 endif()
 
 if(PS2X_IS_ARM_TARGET)
-    message(STATUS "ARM target detected, fetching sse2neon")
-
-    include(FetchContent)
-    FetchContent_Declare(
-        sse2neon
-        GIT_REPOSITORY https://github.com/DLTcollab/sse2neon.git
-        GIT_TAG v1.9.1
-        GIT_SHALLOW TRUE
-    )
-    FetchContent_MakeAvailable(sse2neon)
-
-    include_directories(${sse2neon_SOURCE_DIR})
+    # SSE intrinsics through sse2neon, kept in ps2xRuntime/third_party/sse2neon (ps2xRuntime/include/ps2_simd.h).
+    message(STATUS "ARM target detected: SSE intrinsics map to NEON (sse2neon)")
     add_compile_definitions(USE_SSE2NEON)
+    # No fused multiply-adds: the PS2 rounds every multiply and add, and ARM compilers fuse a * b + c by default
+    # (clang: within an expression), which moves texture coordinates by a hair and drops texels on the phone.
+    if(NOT MSVC)
+        add_compile_options(-ffp-contract=off)
+    endif()
 
-    if(PS2X_IS_AARCH64_TARGET AND APPLE)
+    if(PS2X_IS_AARCH64_TARGET AND ANDROID)
+        # The NDK's defaults (ARMv8-A with NEON): every 64-bit Android device has them, not always CRC or crypto.
+        message(STATUS "Android ARM64 - using the NDK's compiler flags")
+    elseif(PS2X_IS_AARCH64_TARGET AND APPLE)
         # macOS ARM64 already uses optimal defaults
         message(STATUS "macOS ARM64 - using default compiler flags")
     elseif(PS2X_IS_AARCH64_TARGET AND MSVC)

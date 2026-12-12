@@ -220,6 +220,10 @@ namespace ps2x::host
     bool fastForwardKeyPressed();
     // True once per Escape press while the window is fullscreen. That press is kept from the game (no Circle).
     bool leaveFullscreenPressed();
+    // What the game is showing, for the touch controls (hidden during movies and story scenes until the screen is
+    // touched). Any thread.
+    void noteVideoFrame();         // a movie picture was decoded (sceMpegGetPicture)
+    void setStoryScene(bool on);   // a game override: a story scene (cut-scene) runs
     // A message box for errors a player must see (no console on Windows). Works before initWindow().
     void showErrorDialog(const char *title, const char *message);
 }
