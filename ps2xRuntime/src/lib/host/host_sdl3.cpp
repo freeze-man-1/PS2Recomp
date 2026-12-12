@@ -538,8 +538,8 @@ void main()
             dstH = outH;
             if (g_scaling != Scaling::Stretch)
             {
-                // Widescreen frames (gs_widescreen.h) hold a 16:9 picture squeezed into the 4:3 frame.
-                const float wide = ps2x::widescreen::presentWide() ? 4.0f / 3.0f : 1.0f;
+                // Widescreen frames (gs_widescreen.h) hold a wider picture squeezed into the 4:3 frame.
+                const float wide = ps2x::widescreen::presentWide() ? ps2x::widescreen::widen() : 1.0f;
                 const float aspect = (g_scaling == Scaling::Source ? srcW / srcH : 4.0f / 3.0f) * wide;
                 float h = std::min(static_cast<float>(outH), static_cast<float>(outW) / aspect);
                 if (g_scaling == Scaling::Integer43)
@@ -809,6 +809,9 @@ void main()
         if (g_window)
         {
             sdl3::touch::init(g_window);
+            // Widescreen "fit": the screen's shape, long side over short side (the same in either orientation).
+            if (const SDL_DisplayMode *mode = SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(g_window)); mode && mode->w > 0 && mode->h > 0)
+                ps2x::widescreen::setScreenAspect(static_cast<float>(std::max(mode->w, mode->h)) / static_cast<float>(std::min(mode->w, mode->h)));
             // icon.bmp next to the program, when the game's build put one there.
             if (const char *base = SDL_GetBasePath())
             {

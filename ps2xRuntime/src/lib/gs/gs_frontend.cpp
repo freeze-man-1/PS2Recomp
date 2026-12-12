@@ -1763,6 +1763,35 @@ namespace ps2x::widescreen
         return on;
     }
 
+    namespace
+    {
+        constexpr float kNarrowest = 4.0f / 3.0f, kWidest = 21.0f / 9.0f;
+        std::atomic<float> g_screenAspect{16.0f / 9.0f};
+    }
+
+    void setScreenAspect(float aspect)
+    {
+        if (aspect > 1.0f)
+            g_screenAspect.store(aspect, std::memory_order_relaxed);
+    }
+
+    float widen()
+    {
+        // The target shape: 16:9 unless PS2X_WIDESCREEN is "fit" (the screen's) or a ratio "w:h". 0 = fit.
+        static const float s_target = []
+        {
+            const char *v = std::getenv("PS2X_WIDESCREEN");
+            if (v && std::strcmp(v, "fit") == 0)
+                return 0.0f;
+            float w = 0.0f, h = 0.0f;
+            if (v && std::sscanf(v, "%f:%f", &w, &h) == 2 && w > 0.0f && h > 0.0f)
+                return w / h;
+            return 16.0f / 9.0f;
+        }();
+        const float target = s_target > 0.0f ? s_target : g_screenAspect.load(std::memory_order_relaxed);
+        return std::clamp(target, kNarrowest, kWidest) / kNarrowest;
+    }
+
     void setKick3D(bool is3D) { t_kick3D = is3D; }
     bool kick3D() { return t_kick3D; }
     bool squeezing() { return g_squeezing.load(std::memory_order_relaxed); }
@@ -1861,10 +1890,11 @@ namespace ps2x::widescreen
                              c.frame.fbp, minX, maxX, minY, maxY, in[0].z, in[0].r, in[0].g, in[0].b, in[0].a);
         }
         constexpr float cx = kDisplayWidth * 0.5f;
+        const float s_squeeze = squeeze();
         for (int i = 0; i < n; ++i)
         {
             out[i] = in[i];
-            const float x = cx + (in[i].x - ox - cx) * kSqueeze + ox;
+            const float x = cx + (in[i].x - ox - cx) * s_squeeze + ox;
             out[i].x = std::round(x * 16.0f) / 16.0f; // GS 12.4 positions
         }
         return true;

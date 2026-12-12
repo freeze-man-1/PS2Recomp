@@ -1,5 +1,6 @@
 #pragma once
-// Widescreen (16:9) presentation, PS2X_WIDESCREEN=1 (settings: display.widescreen). Default off.
+// Widescreen presentation, PS2X_WIDESCREEN=1 (16:9) or fit (the screen's shape; settings: display.widescreen and
+// display.widescreen_shape). Default off. Below, 4/3 and 3/4 stand for widen() and squeeze().
 //
 // The game widens its own 3D camera (Hor+, a game override scales the camera's horizontal view window by 4/3), so
 // its 3D picture arrives squeezed into the 640-pixel frame. The window then shows frames that contain 3D at 16:9,
@@ -33,6 +34,11 @@ namespace ps2x::widescreen
     // Called once per latched frame by the GS frontend with the buffers it showed: updates the two flags above.
     void endFrame(uint32_t displayFbp, uint32_t sourceFbp);
 
-    // Horizontal factor 2D is squeezed by (3/4) and the 3D view is widened by (4/3).
-    constexpr float kSqueeze = 0.75f;
+    // How much wider than 4:3 the 3D view is made: 4/3 for 16:9 (PS2X_WIDESCREEN=1 or 16:9), the screen's own shape
+    // for PS2X_WIDESCREEN=fit, or a ratio such as 21:9; between 4:3 and 21:9. 2D is squeezed by its inverse.
+    float widen();
+    inline float squeeze() { return 1.0f / widen(); }
+
+    // The screen's shape (long side / short side), set by the host when it opens its window; used by "fit".
+    void setScreenAspect(float aspect);
 }

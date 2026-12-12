@@ -509,7 +509,9 @@ namespace ps2x::settings
             put("PS2X_GS_LAYER_DITHER", fog == "high" ? "1" : fog == "low" ? "0" : "auto");
             put("PS2X_GS_FOG_LOWRES", fog == "low" ? "1" : "0");
         }
-        put("PS2X_WIDESCREEN", s.getBool("display.widescreen", false) ? "1" : "0");
+        // display.widescreen_shape: "16:9" (default) or "fit" (the screen's own shape, up to 21:9).
+        put("PS2X_WIDESCREEN", !s.getBool("display.widescreen", false) ? "0"
+                               : s.get("display.widescreen_shape", "16:9") == "fit" ? "fit" : "1");
         put("PS2X_LANG", s.get("game.language"));
         put("PS2X_LANG_DIR", s.get("paths.lang_dir"));
         put("PS2X_MC_DIR", s.get("paths.memcard_dir"));

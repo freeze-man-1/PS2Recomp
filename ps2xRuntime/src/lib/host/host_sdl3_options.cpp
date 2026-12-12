@@ -120,7 +120,7 @@ namespace ps2x::options
         std::string g_startRenderer, g_startLanguage;
         int g_startScale = 1;
         std::string g_startFog = "auto";
-        bool g_startWide = false;
+        std::string g_startWide = "0"; // PS2X_WIDESCREEN at start: 0, 1 (16:9) or fit
 
         template <size_t N>
         int indexOf(const char *const (&ids)[N], const std::string &v, int fallback)
@@ -371,14 +371,19 @@ namespace ps2x::options
                 ImGui::SetTooltip("High dithers fog and glow layers like the PS2.\n"
                                   "Low draws heavy fog layers at native resolution (softer fog, much faster above 1x\n"
                                   "on integrated GPUs) and drops their dither; the rest keeps the internal resolution.");
-            bool wide = s.getBool("display.widescreen", false);
-            if (ImGui::Checkbox("Widescreen (16:9)", &wide))
+            static const char *const kWideLabels[] = {"Off (4:3)", "16:9", "Fit screen"};
+            static const char *const kWideIds[] = {"off", "16:9", "fit"};
+            int wide = !s.getBool("display.widescreen", false) ? 0 : s.get("display.widescreen_shape", "16:9") == "fit" ? 2 : 1;
+            if (combo("Widescreen", wide, kWideLabels, 3))
             {
-                s.setBool("display.widescreen", wide);
+                s.setBool("display.widescreen", wide != 0);
+                if (wide != 0)
+                    s.set("display.widescreen_shape", kWideIds[wide]);
                 g_dirty = true;
             }
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Wider 3D view; menus and text keep their 4:3 shape in the middle. Movies and 2D screens stay 4:3.\n"
+                ImGui::SetTooltip("Wider 3D view, not stretched; menus and text keep their 4:3 shape in the middle. Movies and 2D\n"
+                                  "screens stay 4:3. Fit screen matches the screen's shape (phones: up to 21:9).\n"
                                   "Best with an internal resolution of 2x or more.");
         }
 
@@ -703,8 +708,9 @@ namespace ps2x::options
         g_startFog = std::getenv("PS2X_GS_LAYER_DITHER") ? std::string(std::getenv("PS2X_GS_LAYER_DITHER")) : std::string("auto");
         g_startFog = g_startFog == "1" ? "high" : g_startFog == "0" ? "low" : "auto";
         g_startScale = std::getenv("PS2X_GS_SCALE") ? std::clamp(std::atoi(std::getenv("PS2X_GS_SCALE")), 1, 4) : 1;
-        g_startWide = std::getenv("PS2X_WIDESCREEN") && std::strcmp(std::getenv("PS2X_WIDESCREEN"), "0") != 0 &&
-                      *std::getenv("PS2X_WIDESCREEN") != '\0';
+        g_startWide = std::getenv("PS2X_WIDESCREEN") ? std::getenv("PS2X_WIDESCREEN") : "0";
+        if (g_startWide.empty())
+            g_startWide = "0";
         g_startLanguage = currentLanguage();
         applyAll(s);
     }
@@ -1177,7 +1183,8 @@ namespace ps2x::options
 
             const bool restart = s.get("display.renderer", "gpu") != g_startRenderer ||
                                  (g_startRenderer == "gpu" && std::clamp(s.getInt("display.render_scale", 1), 1, 4) != g_startScale) ||
-                                 s.getBool("display.widescreen", false) != g_startWide ||
+                                 (!s.getBool("display.widescreen", false) ? std::string("0")
+                                  : s.get("display.widescreen_shape", "16:9") == "fit" ? std::string("fit") : std::string("1")) != g_startWide ||
                                  (g_startRenderer == "gpu" && s.get("display.fog_quality", "auto") != g_startFog) ||
                                  s.get("game.language", g_startLanguage) != g_startLanguage || switchesChanged(s);
             ImGui::Separator();
